@@ -379,7 +379,7 @@ func TestTodoResume(t *testing.T) {
 		`{"type":"user","isSidechain":true,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"x1","content":"Updated task #2 status"}]}}`,
 		`{"type":"ai-title","aiTitle":"Tasks"}`)
 	modelResumeSubmit(m, "/resume t3")
-	if got, want := todoList(m), []string{"1 completed Read (Reading)", "2 in_progress Write (Writing)"}; !reflect.DeepEqual(got, want) {
+	if got, want := todoList(m), []string{"1 completed Read (Reading)", "2 completed Write (Writing)"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("rebuilt %q, want %q", got, want)
 	}
 	// A conversation without task calls has no list.
@@ -623,5 +623,22 @@ func TestTodoDoneOpen(t *testing.T) {
 	m.todo.open = true
 	if got, want := todoRows(m, 80, 10), []string{"  ✔ 1/1 done · ctrl+t hide", "  └ ✔ a"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("rows %q, want %q", got, want)
+	}
+}
+
+// Expanding tasks and wrapping a prompt share the screen without moving the caret off its text.
+func TestTodoMultilinePrompt(t *testing.T) {
+	for _, h := range []int{16, 24, 40} {
+		m := drawTestModel(t, 100, h)
+		m.crew, m.ideHeight = newCrew(), -1
+		todoCreate(m, "read", "write")
+		m.todo.open = true
+		text := strings.Repeat("word ", 50)
+		m.Input = Input{Text: []rune(text), Cursor: len(text)}
+		v := m.View()
+		drawCheckSize(t, v.Content, 100, h)
+		if v.Cursor == nil || v.Cursor.Y != h-3 {
+			t.Fatalf("height %d: caret %+v", h, v.Cursor)
+		}
 	}
 }

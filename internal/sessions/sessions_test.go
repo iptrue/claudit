@@ -168,6 +168,7 @@ func TestCalls(t *testing.T) {
 	}
 	want := []Call{
 		{Name: "TaskCreate", Input: map[string]any{"subject": "Read"}, Output: "Task #1 created successfully: Read"},
+		{Name: "TaskCreate", Input: map[string]any{"subject": "its"}, Output: "Task #2 created successfully: its"},
 		{Name: "TaskUpdate", Input: map[string]any{"taskId": "1", "status": "completed"}, Output: "Updated task #1 status", Error: true},
 	}
 	if !reflect.DeepEqual(got, want) {

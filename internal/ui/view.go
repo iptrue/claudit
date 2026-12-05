@@ -58,13 +58,19 @@ func (m *Model) View() tea.View {
 
 	entries := m.chatEntries()
 	tasks := m.drawTodo(w, max(1, h/4))
+	in, cx, cy := renderInputRows(&m.Input, w-4, "Ask claude…", m.PanelFocus, inputMaxRows(h))
+	extra := len(in) - 1 // the rows the prompt takes past its one
+	// Laid out as for a one-row prompt, so that the IDE stays as typing goes on: the conversation
+	// gives up the rows, the IDE only those the conversation has not.
 	ideH, chatH := drawLayout(h, drawChatCount(&m.chatLines, entries, w))
+	fromChat := min(extra, chatH)
+	ideH, chatH = ideH-(extra-fromChat), chatH-fromChat
 	if m.inspection != nil && h >= drawIDEH {
 		if m.inspection.height < 0 {
 			m.inspection.height = ideH
 		}
-		ideH = min(m.inspection.height, h-4)
-		chatH = h - ideH - 4
+		ideH = min(m.inspection.height, h-4-extra)
+		chatH = h - ideH - 4 - extra
 	}
 	m.ideHeight = ideH // before the task list takes its rows, which it does anew each frame
 	// The task list's rows come from the IDE, down to todoIDEKeep rows, so that the conversation
@@ -142,7 +148,6 @@ func (m *Model) View() tea.View {
 	if len(tasks) > 0 && len(m.Suggest) == 0 { // a click on the task rows opens or closes the list, as ctrl+t does; the completions cover them
 		m.zones = append(m.zones, m.todoZone(ideH+chatH, w, len(tasks)))
 	}
-	in, cx := renderInput(&m.Input, w-4, "Ask claude…", m.PanelFocus)
 	var parts []string
 	if ideH > 0 {
 		parts = append(parts, top)
@@ -156,7 +161,7 @@ func (m *Model) View() tea.View {
 	if bangInput(m.Input.Text) && !m.PanelFocus {
 		border = theme.Pink // the shell mode, as Claude Code marks it
 	}
-	parts = append(parts, strings.Join(drawBox([]string{in}, w-4, border), "\n"), renderStatus(m.Status, hints, w))
+	parts = append(parts, strings.Join(drawBox(in, w-4, border), "\n"), renderStatus(m.Status, hints, w))
 	base := strings.Join(parts, "\n")
 
 	under := []*lipgloss.Layer{lipgloss.NewLayer(base)}
@@ -184,7 +189,7 @@ func (m *Model) View() tea.View {
 		over = lipgloss.NewLayer(box).X((w - lipgloss.Width(box)) / 2).Y((h - lipgloss.Height(box)) / 2)
 		m.zones = nil // a click anywhere closes it
 	case !m.PanelFocus: // the keys go to the agents panel: no caret in the prompt
-		v.Cursor = tea.NewCursor(2+cx, ideH+chatH+len(tasks)+1)
+		v.Cursor = tea.NewCursor(2+cx, ideH+chatH+len(tasks)+1+cy)
 	}
 	selecting := m.sel.drag && m.sel.out(m.Now) < 1 && m.Popup == nil && !m.ShowHelp
 	if len(under) == 1 && over == nil && !selecting {
@@ -295,6 +300,10 @@ func drawTitle(st Status, asking bool) (string, *tea.ProgressBar) {
 func drawNotice(text string) string {
 	return "\x1b]9;" + ansi.Truncate(strings.ReplaceAll(drawUnescaped(text), "\n", " "), 160, "…") + "\x07"
 }
+
+// inputMaxRows is how many rows the prompt grows to on a screen h rows high: a quarter of it,
+// ten at most, as long as the conversation keeps room.
+func inputMaxRows(h int) int { return min(10, max(1, h/4)) }
 
 // drawLayout splits the height: the IDE on top, then the chat, as tall as its chat lines up to
 // drawChatShare of the screen, the input box (3 lines) and the status line. Below drawIDEH rows
