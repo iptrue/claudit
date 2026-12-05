@@ -54,7 +54,6 @@ type Model struct {
 	named      string             // the name the conversation was given, by /rename or before it was resumed
 	naming     string             // the name a /rename on its way asks for, shown until claude says which it took
 	renameTurn bool               // the turn runs /rename: claude's reply tells the name it took
-	titled     titleScan          // what sessionName read of the chat, kept while the chat is the same
 	StartModel string             // the model claude starts with as args or settings name it ("opus"), shown until a turn tells
 
 	chatMax    int               // largest useful ChatScroll, written by View

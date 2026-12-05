@@ -22,51 +22,6 @@ func modelTitleNew(t *testing.T) (*Model, *[]protocol.Outbound) {
 	return m, sent
 }
 
-// The conversation is named by an issue key in its first prompts, with words of that prompt,
-// else by the first words of its first prompt that says enough; greetings, commands, answers,
-// links and placeholders name nothing.
-func TestModelTitleName(t *testing.T) {
-	prompt := func(text string) ChatEntry { return ChatEntry{Kind: UserEntry, Text: text} }
-	cases := []struct {
-		name string
-		chat []ChatEntry
-		want string
-	}{
-		{"none yet", nil, ""},
-		{"greeting", []ChatEntry{prompt("Are you there?"), prompt("hi")}, ""},
-		{"first words", []ChatEntry{prompt("Are you there?"), prompt("Why does the formatter cut the tail of a record")},
-			"Why does the formatter cut the tail of a"},
-		{"key first", []ChatEntry{prompt("Why does the formatter cut the tail"), prompt("It is https://tracker.example.com/issue/ABC-125036, see it"),
-			prompt("DEV-1: other")}, "ABC-125036 It is see it"},
-		{"key with words", []ChatEntry{prompt("ABC-125036: record tail cut [Pasted text #1 +20 lines]")}, "ABC-125036 record tail cut"},
-		{"key too late", []ChatEntry{prompt("one"), prompt("two"), prompt("three"), prompt("four"),
-			prompt("Five words to name it"), prompt("DEV-7 late")}, "Five words to name it"},
-		{"not prompts", []ChatEntry{{Kind: UserEntry, Text: "DEV-2 answer to a question", Answer: true},
-			{Kind: UserEntry, Text: "DEV-3 queued for the next turn", Queued: true},
-			{Kind: CommandEntry, Text: "DEV-4 said by the CLI"}, prompt("/rename DEV-5"), prompt("!git log DEV-6 here"),
-			prompt("<bash-input>ls DEV-8</bash-input>"), prompt("Fix the flaky test in sessions")}, "Fix the flaky test in sessions"},
-		{"not keys", []ChatEntry{prompt("UTF-8 GPT-4 SHA-256 AES-128 ISO-8601 COVID-19 CVE-2024-1234 RFC-2119 TLS-13 RSA-2048")},
-			"UTF-8 GPT-4 SHA-256 AES-128 ISO-8601"},
-		{"a key among them", []ChatEntry{prompt("SHA-256 of the DEV-77 file is wrong")}, "DEV-77 SHA-256 of the file is wrong"},
-		{"short keys", []ChatEntry{prompt("ABC-12 fix it")}, "ABC-12 fix it"},
-		{"one digit is no key", []ChatEntry{prompt("Why does the formatter cut the tail"), prompt("see DEV-7 here")}, "Why does the formatter cut the tail"},
-		{"one letter is no key", []ChatEntry{prompt("Why does the formatter cut the tail"), prompt("see A1-77 here")}, "Why does the formatter cut the tail"},
-		{"secrets", []ChatEntry{prompt("Deploy with ghp_" + strings.Repeat("a", 36) + " and TOKEN=abc123 then AKIA" + strings.Repeat("B", 16) +
-			" or glpat-" + strings.Repeat("x", 20) + " sk-ant-api03-abcdef xoxb-123-456 now")}, "Deploy with and then or now"},
-		{"a hash", []ChatEntry{prompt("commit 0123456789abcdef0123456789abcdef01234567 broke the build")}, "commit broke the build"},
-		{"secrets beside a key", []ChatEntry{prompt("DEV-12 use key=sk123 here ok")}, "DEV-12 use here ok"},
-		{"not secrets", []ChatEntry{prompt("sk-learn xoxo abcdefghijklmnopqrs is it")}, "sk-learn xoxo abcdefghijklmnopqrs is it"},
-		{"long word", []ChatEntry{prompt(strings.Repeat("x.", 25) + " and more words")}, strings.Repeat("x.", 19) + "x…"},
-	}
-	for _, c := range cases {
-		m, _ := modelTitleNew(t)
-		m.Chat = c.chat
-		if got := m.sessionName(); got != c.want {
-			t.Errorf("%s: %q, want %q", c.name, got, c.want)
-		}
-	}
-}
-
 // The title names the conversation and the project and marks what claude does: a spinner while
 // it works, "?" while it asks, "✓" for a turn that ended while the user was away, "!" for one that
 // failed, until the window has the focus again or claude works again.
@@ -75,6 +30,7 @@ func TestModelTitleMarks(t *testing.T) {
 	if s := modelTitle(m); s != "claudit · MTS" {
 		t.Errorf("idle, no name: %q", s)
 	}
+	m.named = "Fix the flaky test in sessions please"
 	modelResumeSubmit(m, "Fix the flaky test in sessions please")
 	if s := modelTitle(m); s != "● Fix the flaky test in sessions please · MTS" {
 		t.Errorf("working: %q", s)
@@ -125,6 +81,7 @@ func TestModelTitleFailed(t *testing.T) {
 	for _, text := range []string{"API Error: 500 boom", ""} {
 		m, _ := modelTitleNew(t)
 		m.Update(tea.BlurMsg{})
+		m.named = "Fix the flaky test in sessions please"
 		modelResumeSubmit(m, "Fix the flaky test in sessions please")
 		modelEvents(m, protocol.Result{IsError: true, Text: text})
 		if s := modelTitle(m); !strings.HasPrefix(s, "! Fix the flaky") {
@@ -136,6 +93,7 @@ func TestModelTitleFailed(t *testing.T) {
 		}
 	}
 	m, _ := modelTitleNew(t)
+	m.named = "Fix the flaky test in sessions please"
 	modelResumeSubmit(m, "Fix the flaky test in sessions please")
 	modelEvents(m, protocol.Exited{})
 	if s := modelTitle(m); s != "✗ Fix the flaky test in sessions please · MTS" {
@@ -144,46 +102,6 @@ func TestModelTitleFailed(t *testing.T) {
 	m.Update(tea.BlurMsg{})
 	if s := modelTitle(m); !strings.HasPrefix(s, "✗ ") {
 		t.Errorf("exited away: %q", s)
-	}
-}
-
-// A conversation named by its prompts is cut once while the chat stays as it is, and its name
-// follows the chat when it changes: more prompts, /clear, another conversation of as many entries.
-func TestModelTitleNameKept(t *testing.T) {
-	m, _ := modelTitleNew(t)
-	for i := range 200 {
-		m.Chat = append(m.Chat, ChatEntry{Kind: UserEntry, Text: "Why does the formatter cut the tail of a record " + strings.Repeat("x ", i)},
-			ChatEntry{Kind: AssistantEntry, Text: "Because."})
-	}
-	if got := m.sessionName(); got != "Why does the formatter cut the tail of a" {
-		t.Fatalf("name %q", got)
-	}
-	if n := testing.AllocsPerRun(10, func() { m.sessionName() }); n != 0 {
-		t.Errorf("a chat named already is scanned again: %v allocations", n)
-	}
-	m.Chat = append(m.Chat, ChatEntry{Kind: UserEntry, Text: "DEV-4242 is the key"}) // too late for a key
-	if got := m.sessionName(); got != "Why does the formatter cut the tail of a" {
-		t.Errorf("a late prompt: %q", got)
-	}
-	m.Chat = append(make([]ChatEntry, 0, 8), ChatEntry{Kind: UserEntry, Text: "Why does the formatter cut the tail"})
-	if got := m.sessionName(); got != "Why does the formatter cut the tail" {
-		t.Fatalf("first prompt: %q", got)
-	}
-	m.Chat = append(m.Chat, ChatEntry{Kind: UserEntry, Text: "DEV-4242 is the key"}) // room left: the same array
-	if got := m.sessionName(); got != "DEV-4242 is the key" {
-		t.Errorf("a prompt with a key: %q", got)
-	}
-	m.Chat = []ChatEntry{{Kind: UserEntry, Text: "DEV-4242 the tail is cut"}}
-	if got := m.sessionName(); got != "DEV-4242 the tail is cut" {
-		t.Errorf("another chat: %q", got)
-	}
-	m.Chat = []ChatEntry{{Kind: UserEntry, Text: "DEV-4243 the head is cut"}} // as long, other prompts
-	if got := m.sessionName(); got != "DEV-4243 the head is cut" {
-		t.Errorf("another chat of as many entries: %q", got)
-	}
-	modelEvents(m, protocol.Reset{})
-	if got := m.sessionName(); got != "" {
-		t.Errorf("cleared: %q", got)
 	}
 }
 
@@ -197,7 +115,7 @@ func TestModelRenameExited(t *testing.T) {
 		t.Fatalf("as it goes: %q", s)
 	}
 	modelEvents(m, protocol.Exited{})
-	if s := m.sessionName(); s != "Fix the flaky test in sessions please" || m.renameTurn {
+	if s := m.sessionName(); s != "" || m.renameTurn {
 		t.Errorf("claude exited: %q, rename turn %v", s, m.renameTurn)
 	}
 }
@@ -232,7 +150,7 @@ func TestModelRename(t *testing.T) {
 	modelEvents(m, protocol.Result{})
 	n := len(*sent)
 	modelResumeSubmit(m, "/rename")
-	if len(*sent) != n || !modelResumeSaid(m, "This conversation has no name; the title calls it DEV-95 cut tail") {
+	if len(*sent) != n || !modelResumeSaid(m, "This conversation has no name · /rename <name> names it") {
 		t.Fatalf("/rename alone: sent %v, chat %+v", (*sent)[n:], m.Chat[len(m.Chat)-1])
 	}
 
@@ -277,7 +195,7 @@ func TestModelRename(t *testing.T) {
 	}
 
 	modelEvents(m, protocol.Init{SessionID: "s2", Model: "m"}) // another conversation
-	if s := m.sessionName(); s != "DEV-95 cut tail" {
+	if s := m.sessionName(); s != "" {
 		t.Errorf("new conversation: %q", s)
 	}
 }
@@ -294,7 +212,7 @@ func TestModelRenameResume(t *testing.T) {
 	if s := m.sessionName(); s != "Tail cut" {
 		t.Errorf("resumed: %q", s)
 	}
-	modelResumeSubmit(m, "/resume a1") // without a name, its prompts name it: "add div" says too little
+	modelResumeSubmit(m, "/resume a1") // without an explicit name, the project remains the title
 	if s := m.sessionName(); s != "" {
 		t.Errorf("resumed without a name: %q", s)
 	}
