@@ -328,3 +328,29 @@ func TestModelBtwRefused(t *testing.T) {
 		})
 	}
 }
+
+// A side question asks what was pasted, not its placeholder; a paste of nothing but blank lines
+// asks nothing, and /btw says how it is used.
+func TestModelBtwPasted(t *testing.T) {
+	m, sent := modelLocalNew(t)
+	m.Status.Busy = true
+	modelPress(m, inputTyped("/btw ")...)
+	modelPasteRun(m, "a\nb\nc\nd")
+	modelPress(m, inputKey("enter"))
+	if len(*sent) != 1 {
+		t.Fatalf("btw sent %#v", *sent)
+	}
+	if q, ok := (*sent)[0].(protocol.SideQuestion); !ok || q.Question != "a\nb\nc\nd" {
+		t.Errorf("btw sent %#v", *sent)
+	}
+	if p, ok := m.Popup.(*BtwPopup); !ok || p.Question != "a\nb\nc\nd" {
+		t.Errorf("btw popup %#v", m.Popup)
+	}
+	m.Popup = nil
+	modelPress(m, inputTyped("/btw ")...)
+	modelPasteRun(m, "\n \n\n\n")
+	modelPress(m, inputKey("enter"))
+	if len(*sent) != 1 || m.Popup != nil {
+		t.Errorf("btw of blank lines: sent %#v popup %#v", *sent, m.Popup)
+	}
+}

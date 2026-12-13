@@ -71,6 +71,7 @@ func (m *Model) local(output string) {
 	if m.Status.Busy && at > 0 && m.Chat[at-1].Kind == AssistantEntry {
 		at--
 	}
+	m.chatInserted(at)
 	m.Chat = slices.Insert(m.Chat, at, ChatEntry{Kind: CommandEntry, Text: output, At: m.clock()})
 }
 
@@ -143,7 +144,7 @@ func drawExport(chat []ChatEntry, project, when string) string {
 		}
 		switch e.Kind {
 		case UserEntry:
-			fmt.Fprintf(&b, "**%s›** %s\n\n", at, strings.TrimSpace(e.Text))
+			fmt.Fprintf(&b, "**%s›** %s\n\n", at, strings.TrimSpace(pastedPrompt(e))) // the pasted texts as sent
 		case AssistantEntry:
 			if t := strings.TrimSpace(e.Text); t != "" {
 				b.WriteString(t + "\n\n")
@@ -260,7 +261,7 @@ func (*BtwPopup) isPopup() {}
 // and neither joins the conversation. The side questions answered before go along, for follow-ups.
 func (m *Model) btw(question string) {
 	switch {
-	case question == "":
+	case strings.TrimSpace(question) == "":
 		m.local("/btw <question>: ask while claude works, outside the conversation")
 	case m.Status.Replay:
 		m.local("replay: /btw is not available")
