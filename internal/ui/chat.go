@@ -31,6 +31,7 @@ type chatCache struct {
 	width   int
 	entries []ChatEntry // each entry as it was when drawn
 	lines   [][]string
+	code    [][]drawCodeBlock // the blocks of code in each entry's lines
 }
 
 // draw returns the lines of entry i, drawing it again only when it changed.
@@ -41,11 +42,22 @@ func (c *chatCache) draw(i int, e ChatEntry, w int) []string {
 	for len(c.entries) <= i {
 		c.entries = append(c.entries, ChatEntry{Kind: -1}) // never equal to a real entry
 		c.lines = append(c.lines, nil)
+		c.code = append(c.code, nil)
 	}
 	if c.entries[i] != e {
-		c.entries[i], c.lines[i] = e, drawEntry(e, w)
+		c.lines[i], c.code[i] = drawEntryBlocks(e, w)
+		c.entries[i] = e
 	}
 	return c.lines[i]
+}
+
+// codeOf is the blocks of code in the lines of entry i as draw drew them last, by its index among
+// them.
+func (c *chatCache) codeOf(i int) []drawCodeBlock {
+	if i < 0 || i >= len(c.code) {
+		return nil
+	}
+	return c.code[i]
 }
 
 // drawChatTime is the room at the right of the chat for the time of a message, "  15:04"; a chat
@@ -71,11 +83,11 @@ func drawChatCount(cache *chatCache, entries []ChatEntry, width int) int {
 }
 
 // drawChatLines are the lines of the conversation tw cells wide, and beside each the time its
-// entry was said when it is the entry's first and aw leaves room for it, and the index of the
-// entry it draws (-1 for none). A blank line sets the user's prompts apart from what claude said
-// before them; claude's caret stands in its place. An answer to a popup's question sticks to the
-// question instead, and the blank line goes after it.
-func drawChatLines(cache *chatCache, entries []ChatEntry, tw, aw int) (lines, times []string, owners []int) {
+// entry was said when it is the entry's first and aw leaves room for it, and what it draws: its
+// entry and its index among the entry's lines (entry -1 for none). A blank line sets the user's
+// prompts apart from what claude said before them; claude's caret stands in its place. An answer
+// to a popup's question sticks to the question instead, and the blank line goes after it.
+func drawChatLines(cache *chatCache, entries []ChatEntry, tw, aw int) (lines, times []string, owners []chatRow) {
 	prev := ChatEntry{Kind: UserEntry}
 	for i, e := range entries {
 		drawn := cache.draw(i, e, tw)
@@ -87,7 +99,7 @@ func drawChatLines(cache *chatCache, entries []ChatEntry, tw, aw int) (lines, ti
 		}
 		prompt := e.Kind == UserEntry && !e.Answer && prev.Kind != UserEntry && prev.Kind != CaretEntry
 		if (prompt || prev.Answer) && len(lines) > 0 {
-			lines, times, owners = append(lines, ""), append(times, ""), append(owners, -1)
+			lines, times, owners = append(lines, ""), append(times, ""), append(owners, chatRow{entry: -1})
 		}
 		prev = e
 		for j, l := range drawn {
@@ -95,16 +107,20 @@ func drawChatLines(cache *chatCache, entries []ChatEntry, tw, aw int) (lines, ti
 			if j == 0 && aw > 0 && !e.At.IsZero() {
 				at = styleDim.Render(e.At.Format("15:04"))
 			}
-			lines, times, owners = append(lines, l), append(times, at), append(owners, i)
+			lines, times, owners = append(lines, l), append(times, at), append(owners, chatRow{entry: i, line: j})
 		}
 	}
 	return lines, times, owners
 }
 
+// chatRow is what a row of the chat draws: a line of an entry, by its index among the entry's
+// lines; entry -1 for none.
+type chatRow struct{ entry, line int }
+
 // renderChat draws the tail of the conversation, scrolled up by scroll lines, into exactly width×height cells:
 // each entry with the time it was said grey at the right of its first line. maxScroll is the largest
-// scroll that still shows something new; shown is the index of the entry each row draws, -1 for none.
-func renderChat(cache *chatCache, entries []ChatEntry, width, height, scroll int) (out string, maxScroll int, shown []int) {
+// scroll that still shows something new; shown is what each row draws.
+func renderChat(cache *chatCache, entries []ChatEntry, width, height, scroll int) (out string, maxScroll int, shown []chatRow) {
 	tw, aw := drawChatWidths(width)
 	lines, times, owners := drawChatLines(cache, entries, tw, aw)
 
@@ -112,15 +128,16 @@ func renderChat(cache *chatCache, entries []ChatEntry, width, height, scroll int
 	scroll = min(max(scroll, 0), maxScroll)
 	end := len(lines) - scroll
 	from := max(0, end-height)
-	rows, shown := make([]string, height), make([]int, height)
+	rows, shown := make([]string, height), make([]chatRow, height)
 	top := height - (end - from) // tail-aligned: short logs sit right above the input
 	for i := range rows {
 		var l string
-		shown[i] = -1
+		shown[i] = chatRow{entry: -1}
 		if i >= top {
-			l, shown[i] = "  "+lines[from+i-top], owners[from+i-top]
-			if at := times[from+i-top]; at != "" {
-				l = "  " + drawFit(lines[from+i-top], tw) + "  " + at
+			k := from + i - top
+			l, shown[i] = "  "+lines[k], owners[k]
+			if at := times[k]; at != "" {
+				l = "  " + drawFit(lines[k], tw) + "  " + at
 			}
 		}
 		rows[i] = drawFit(l, width)
@@ -161,20 +178,11 @@ func drawEntry(e ChatEntry, w int) []string {
 		if strings.TrimSpace(e.Text) == "" {
 			return nil // a text block that has not streamed anything yet
 		}
-		var lines []string
-		if e.Bash {
-			lines = drawStyled(drawDense(drawWrap(e.Text, w-2)), styleBash.Render)
-		} else {
-			lines = drawDense(drawMarkdown(e.Text, w-2))
+		if !e.Bash {
+			lines, _ := drawEntryBlocks(e, w)
+			return lines
 		}
-		for i, l := range lines {
-			gutter := "  "
-			if i == 0 {
-				gutter = styleReply.Render("› ")
-			}
-			lines[i] = gutter + l
-		}
-		return lines
+		return drawReplyGutter(drawStyled(drawDense(drawWrap(e.Text, w-2)), styleBash.Render))
 	case CommandEntry:
 		if e.Bang != "" {
 			return drawBang(e, w)
@@ -193,6 +201,46 @@ func drawEntry(e ChatEntry, w int) []string {
 		return []string{"  " + lipgloss.NewStyle().Foreground(drawAgentColor(0)).Render(e.Text)}
 	}
 	return nil
+}
+
+// drawReplyCode renders a reply of claude's into lines of at most w cells with no line blank, and
+// where its blocks of code went among them.
+func drawReplyCode(text string, w int) ([]string, []drawCodeBlock) {
+	lines, code := drawMarkdownCode(text, w)
+	dense, at := make([]string, 0, len(lines)), make([]int, len(lines)+1) // at: where each line went
+	for i, l := range lines {
+		at[i] = len(dense)
+		if strings.TrimSpace(ansi.Strip(l)) != "" {
+			dense = append(dense, l)
+		}
+	}
+	at[len(lines)] = len(dense)
+	for i := range code { // a block's rows are never blank: the bar is on each
+		code[i].from, code[i].to = at[code[i].from], at[code[i].to]
+	}
+	return dense, code
+}
+
+// drawEntryBlocks is drawEntry with where the blocks of code went among the lines, drawn with
+// them; a reply of claude's has them, not a Bash call's line or a prompt.
+func drawEntryBlocks(e ChatEntry, w int) ([]string, []drawCodeBlock) {
+	if e.Kind != AssistantEntry || e.Bash || strings.TrimSpace(e.Text) == "" {
+		return drawEntry(e, w), nil
+	}
+	lines, code := drawReplyCode(e.Text, w-2)
+	return drawReplyGutter(lines), code
+}
+
+// drawReplyGutter puts lines of what claude says after its "›", the rest under it.
+func drawReplyGutter(lines []string) []string {
+	for i, l := range lines {
+		gutter := "  "
+		if i == 0 {
+			gutter = styleReply.Render("› ")
+		}
+		lines[i] = gutter + l
+	}
+	return lines
 }
 
 // drawBang renders a ! command as typed after a "!", then what it printed under a "⎿", as Claude

@@ -136,15 +136,26 @@ func (m *Model) View() tea.View {
 	chat, chatMax, shown := renderChat(&m.chatLines, entries, w, chatH, m.ChatScroll)
 	m.chatMax = chatMax
 	if tw, _ := drawChatWidths(w); chatH > 0 { // the text past the "›", short of the times
+		box := image.Rect(4, ideH, 2+tw, ideH+chatH)
 		m.zones = append(m.zones, zone{y: ideH, w: w, h: chatH,
 			click: func(_, y int) tea.Cmd {
-				call := "" // a Bash line's: a click shows where it ran
-				if i := shown[y]; i >= 0 {
-					call = entries[i].Call
+				// A Bash line's call: a click shows where it ran; a block of code: it is copied.
+				call, block := "", (*chatBlock)(nil)
+				if r := shown[y]; r.entry >= 0 {
+					call = entries[r.entry].Call
+					if b, ok := m.chatBlockAt(r); ok {
+						block = &b
+					}
 				}
-				return m.clickChat(call, o, w, ideH)
+				return m.clickChat(call, block, box, o, w, ideH)
 			},
 			text: func(int, int) image.Rectangle { return image.Rect(4, 0, 2+tw, chatH) }})
+		if m.sel.block != "" && m.sel.out(m.Now) >= 1 { // the light is out: nothing to light again
+			m.forgetBlock()
+		}
+		if m.sel.block != "" { // lit where the block is drawn now
+			m.lightBlock(shown, ideH, box)
+		}
 	}
 	if len(tasks) > 0 && len(m.Suggest) == 0 { // a click on the task rows opens or closes the list, as ctrl+t does; the completions cover them
 		m.zones = append(m.zones, m.todoZone(ideH+chatH, w, len(tasks)))
@@ -192,7 +203,7 @@ func (m *Model) View() tea.View {
 	case !m.PanelFocus: // the keys go to the agents panel: no caret in the prompt
 		v.Cursor = tea.NewCursor(2+cx, ideH+chatH+len(tasks)+1+cy)
 	}
-	selecting := m.sel.drag && m.sel.out(m.Now) < 1 && m.Popup == nil && !m.ShowHelp
+	selecting := m.sel.drag && !m.sel.gone && m.sel.out(m.Now) < 1 && m.Popup == nil && !m.ShowHelp
 	if len(under) == 1 && over == nil && !selecting {
 		v.SetContent(drawBlock(base, w, h))
 		return v
@@ -200,6 +211,9 @@ func (m *Model) View() tea.View {
 	c := lipgloss.NewCanvas(w, h).Compose(lipgloss.NewCompositor(under...))
 	if selecting {
 		m.sel.text = drawSelection(c, m.sel, m.sel.lit(m.Now), m.sel.out(m.Now))
+		if m.sel.block != "" {
+			m.sel.text = m.sel.block // a block clicked is copied whole, not as far as the screen shows it
+		}
 	}
 	if m.Popup != nil || m.ShowHelp {
 		drawDim(c)

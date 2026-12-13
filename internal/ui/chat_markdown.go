@@ -3,6 +3,7 @@ package ui
 import (
 	"regexp"
 	"strings"
+	"unicode"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -29,14 +30,28 @@ var (
 // Source line breaks are kept, and long lines wrap, code too; a fence that is still streaming
 // counts as code to the end.
 func drawMarkdown(src string, w int) []string {
+	out, _ := drawMarkdownCode(src, w)
+	return out
+}
+
+// drawCodeBlock is a fenced block of code as drawn: lines from to to (past its last) of what
+// drawMarkdown drew, a row of the bar each; text is what it holds, as written, for a click to copy.
+type drawCodeBlock struct {
+	from, to int
+	text     string
+}
+
+// drawMarkdownCode is drawMarkdown with where its blocks of code went.
+func drawMarkdownCode(src string, w int) (out []string, code []drawCodeBlock) {
 	w = max(1, w)
-	var out []string
 	lines := strings.Split(strings.Trim(src, "\n"), "\n")
 	for i := 0; i < len(lines); i++ {
 		line := strings.TrimRight(lines[i], " \r")
 		trimmed := strings.TrimSpace(line)
+		start, from, fenced := i, len(out), false
 		switch {
 		case strings.HasPrefix(trimmed, "```"):
+			fenced = true
 			lang := strings.TrimSpace(strings.TrimPrefix(trimmed, "```"))
 			for i++; i < len(lines) && !strings.HasPrefix(strings.TrimSpace(lines[i]), "```"); i++ {
 				if w-2 < 2 { // too narrow to wrap into anything readable
@@ -47,8 +62,8 @@ func drawMarkdown(src string, w int) []string {
 				// long line lost its end (a draft to send, a command). The line is highlighted
 				// whole and its colour goes on past the wrap: the rest of a comment or a string
 				// is not code.
-				code := lipgloss.Wrap(ideview.Highlight(drawClean(lines[i]), lang), w-2, "")
-				for part := range strings.SplitSeq(code, "\n") {
+				wrapped := lipgloss.Wrap(ideview.Highlight(drawClean(lines[i]), lang), w-2, "")
+				for part := range strings.SplitSeq(wrapped, "\n") {
 					out = append(out, styleRule.Render("│ ")+drawFit(part, w-2))
 				}
 			}
@@ -82,6 +97,10 @@ func drawMarkdown(src string, w int) []string {
 				out = append(out, drawFlow(drawSpans(line, styleReply), w, "", "")...)
 			}
 		}
+		if fenced && len(out) > from {
+			indent := len(lines[start]) - len(strings.TrimLeft(lines[start], " "))
+			code = append(code, drawCodeBlock{from: from, to: len(out), text: drawFenceText(lines[start+1:min(i, len(lines))], indent)})
+		}
 	}
 	for len(out) > 0 && out[len(out)-1] == "" {
 		out = out[:len(out)-1]
@@ -89,7 +108,48 @@ func drawMarkdown(src string, w int) []string {
 	for i, l := range out {
 		out[i] = drawTrunc(l, w) // a wide rune cannot be split when w is tiny
 	}
-	return out
+	return out, code
+}
+
+// drawFenceText is what a fenced block of code holds, for a copy: its lines as written, the blank
+// ones around them trimmed, and the indent of the fence (up to that many blanks of each line, as
+// CommonMark has it: a fence in a list item is indented with the item); what the chat cannot show
+// (escape sequences, other controls) goes, and the format characters that reorder or hide what is
+// written (bidirectional controls, a zero-width space).
+func drawFenceText(block []string, indent int) string {
+	text := strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\t' && unicode.IsControl(r) {
+			return -1
+		}
+		return drawNoFormat(r)
+	}, ansi.Strip(strings.Join(block, "\n")))
+	lines := strings.Split(text, "\n")
+	for i, l := range lines {
+		cut := 0
+		for cut < indent && cut < len(l) && l[cut] == ' ' {
+			cut++
+		}
+		lines[i] = l[cut:]
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return strings.Join(lines, "\n")
+}
+
+// drawNoFormat drops from a text the format characters that reorder or hide what is written, for
+// strings.Map: the bidirectional controls and the zero-width space. The others of the class stay:
+// a joiner holds an emoji together, a non-joiner a word, a soft hyphen is part of one.
+func drawNoFormat(r rune) rune {
+	switch {
+	case r == '\u200b', r == '\u200e', r == '\u200f', r == '\u061c',
+		r >= '\u202a' && r <= '\u202e', r >= '\u2066' && r <= '\u2069':
+		return -1
+	}
+	return r
 }
 
 // drawTrunc cuts s to at most w cells, as drawFit does, without padding.

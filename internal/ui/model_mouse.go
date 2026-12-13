@@ -187,13 +187,20 @@ func (m *Model) clickIDE(key string) tea.Cmd {
 	return nil
 }
 
-// clickChat acts on a press on a line of the chat, a Bash line of call ("" for another line): its
-// release, unless the press starts a selection, shows where main ran it in the IDE of o, w×h cells
-// (none when h is 0). The keys go back to the prompt.
-func (m *Model) clickChat(call string, o ideview.Options, w, h int) tea.Cmd {
+// clickChat acts on a press on a line of the chat, a Bash line of call ("" for another line) or a
+// row of a block of code of a reply's (nil for none): its release, unless the press starts a
+// selection, shows where main ran the call in the IDE of o, w×h cells (none when h is 0), or
+// copies what the block holds, lighting it in box, the chat's text on screen. The keys go back
+// to the prompt; a click that only takes them back from the agents panel copies nothing.
+func (m *Model) clickChat(call string, block *chatBlock, box image.Rectangle, o ideview.Options, w, h int) tea.Cmd {
+	refocus := m.PanelFocus
 	m.PanelFocus = false
 	m.onRelease = nil
-	if call != "" && h > 0 {
+	switch {
+	case block != nil && !refocus:
+		b := *block
+		m.onRelease = func() { m.copyBlock(b, box) }
+	case call != "" && h > 0:
 		m.onRelease = func() { m.showCall(call, o, w, h) }
 	}
 	return nil
