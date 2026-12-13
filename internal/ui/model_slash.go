@@ -93,7 +93,7 @@ func (m *Model) slashCommand(text, cmd string) (done bool, run tea.Cmd) {
 	case cmd == "plugins" || cmd == "plugin":
 		return true, m.openPlugins()
 	case cmd == "btw":
-		m.btw(m.pastedTexts(args))
+		m.btw(args)
 	case (cmd == "rename" || cmd == "name") && args == "":
 		m.local(m.nameReport()) // Claude Code would have a model make one up
 	case args == "" && m.openPicker(cmd):

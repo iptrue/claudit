@@ -324,9 +324,9 @@ func TestPastedTexts(t *testing.T) {
 	}
 }
 
-// A goal and a side question carry the pasted text too: the goal is shown as claude is told it,
-// and /btw asks what was pasted, not its placeholder.
-func TestPasteInGoalAndBtw(t *testing.T) {
+// A goal carries the pasted text too: until the CLI confirms it, the goal is shown as claude is
+// told it.
+func TestPasteInGoal(t *testing.T) {
 	for _, busy := range []bool{false, true} {
 		m, sent := modelNew(t, false)
 		m.addCommands([]protocol.Command{{Name: "goal"}})
@@ -349,27 +349,5 @@ func TestPasteInGoalAndBtw(t *testing.T) {
 		if len(*sent) != 1 || modelUserText((*sent)[0]) != "/goal fix\nthe\ntests\nnow" {
 			t.Errorf("busy=%v: sent %#v", busy, *sent)
 		}
-	}
-	m, sent := modelLocalNew(t)
-	m.Status.Busy = true
-	modelPress(m, inputTyped("/btw ")...)
-	modelPasteRun(m, "a\nb\nc\nd")
-	modelPress(m, inputKey("enter"))
-	if len(*sent) != 1 {
-		t.Fatalf("btw sent %#v", *sent)
-	}
-	if q, ok := (*sent)[0].(protocol.SideQuestion); !ok || q.Question != "a\nb\nc\nd" {
-		t.Errorf("btw sent %#v", *sent)
-	}
-	if p, ok := m.Popup.(*BtwPopup); !ok || p.Question != "a\nb\nc\nd" {
-		t.Errorf("btw popup %#v", m.Popup)
-	}
-	// A paste of nothing but blank lines asks nothing: /btw says how it is used.
-	m.Popup = nil
-	modelPress(m, inputTyped("/btw ")...)
-	modelPasteRun(m, "\n \n\n\n")
-	modelPress(m, inputKey("enter"))
-	if len(*sent) != 1 || m.Popup != nil {
-		t.Errorf("btw of blank lines: sent %#v popup %#v", *sent, m.Popup)
 	}
 }
