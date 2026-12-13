@@ -113,7 +113,7 @@ var drawHelpRows = [][2]string{
 	{"esc", "show every agent again, else stop a ! command, else interrupt claude, else clear the prompt, else quit (twice; confirms unfinished tasks)"},
 	{"shift+tab", "permission mode: manual → accept edits → plan → auto; over a request, also answers what the new mode allows"},
 	{"pgup pgdn", "scroll the conversation (or the wheel)"},
-	{"drag", "select text in the conversation or a pane; letting go copies it"},
+	{"drag", "select text in the conversation or a pane; letting go copies it; held past the conversation's top or bottom, it scrolls"},
 	{"click", "what a Bash call does, in the conversation: where it ran, in the terminal"},
 	{"click", "a sent [Pasted text]: show the text in its place; click its first row to fold it"},
 	{"click code", "a block of code in claude's reply is copied as written"},

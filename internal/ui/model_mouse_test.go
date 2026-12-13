@@ -433,7 +433,7 @@ func TestModelMouseSelect(t *testing.T) {
 func TestDrawSelectionEndsWithText(t *testing.T) {
 	c := lipgloss.NewCanvas(10, 3).Compose(lipgloss.NewCompositor(lipgloss.NewLayer("ab\n\nd世")))
 	s := selection{box: image.Rect(0, 0, 10, 3), from: image.Pt(1, 0), to: image.Pt(9, 2), drag: true}
-	if got := drawSelection(c, s, theme.SelBg, 0); got != "b\n\nd世" {
+	if got := drawSelection(c, s, theme.SelBg, 0, 0); got != "b\n\nd世" {
 		t.Errorf("text %q", got)
 	}
 	for y, want := range []string{".#........", "..........", "###......."} {
@@ -1068,5 +1068,485 @@ func TestModelMouseClickCodeCleared(t *testing.T) {
 		if first, _ := modelCodeLit(m); first != -1 || m.sel.block != "" || m.sel.code != (chatBlock{}) {
 			t.Errorf("%s: the new reply is lit from row %d, block %q", name, first, m.sel.block)
 		}
+	}
+}
+
+// modelMouseLines is a chat of n lines "line 00" on, drawn.
+func modelMouseLines(t *testing.T, n int) *Model {
+	t.Helper()
+	m, _ := modelMouseNew(t)
+	for i := range n {
+		m.Chat = append(m.Chat, ChatEntry{Kind: AssistantEntry, Text: fmt.Sprintf("line %02d", i)})
+	}
+	m.View()
+	return m
+}
+
+// modelMouseLinesText is the text of lines "line from" to "line to", as a selection of them whole
+// copies it: past the arrow of the first.
+func modelMouseLinesText(from, to int) string {
+	var rows []string
+	for i := from; i <= to; i++ {
+		rows = append(rows, fmt.Sprintf("line %02d", i))
+	}
+	return strings.Join(rows, "\n")
+}
+
+// A drag held below the chat scrolls it down a frame at a time, the farther below the faster, and
+// the selection takes in the lines that come up; let go, the scroll stops and the copy holds every
+// line dragged over, those scrolled off too.
+func TestModelMouseSelectScrollsDown(t *testing.T) {
+	m := modelMouseLines(t, 60)
+	m.scrollChat(30)
+	m.View()
+	b := m.chatView.box
+	x, y := modelMouseAt(t, m, "line 20")
+	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	m.View()
+	if _, cmd := m.Update(tea.MouseMotionMsg{X: x + 30, Y: b.Max.Y, Button: tea.MouseLeft}); cmd == nil {
+		t.Fatal("held below the chat, no scroll started")
+	}
+	// Another motion past the edge starts no second scroll: one frame is on the way.
+	if _, cmd := m.Update(tea.MouseMotionMsg{X: x + 30, Y: b.Max.Y, Button: tea.MouseLeft}); cmd != nil {
+		t.Error("a second scroll started")
+	}
+	for range 3 {
+		m.View()
+		if _, cmd := m.Update(selScrollMsg{}); cmd == nil {
+			t.Fatal("the scroll stopped while held")
+		}
+	}
+	if m.ChatScroll != 27 {
+		t.Errorf("a line a frame: scrolled %d, want 27", m.ChatScroll)
+	}
+	m.Update(tea.MouseMotionMsg{X: x + 30, Y: b.Max.Y + 2, Button: tea.MouseLeft})
+	m.View()
+	m.Update(selScrollMsg{})
+	if m.ChatScroll != 24 {
+		t.Errorf("three rows below, three lines a frame: scrolled %d, want 24", m.ChatScroll)
+	}
+	m.View()
+	last := 60 - 1 - m.ChatScroll // on the chat's bottom row
+	if got, want := m.selText(), modelMouseLinesText(20, last); got != want {
+		t.Errorf("held: %q, want %q", got, want)
+	}
+	m.Update(tea.MouseReleaseMsg{X: x + 30, Y: b.Max.Y + 2, Button: tea.MouseLeft})
+	if _, cmd := m.Update(selScrollMsg{}); cmd != nil || m.ChatScroll != 24 {
+		t.Errorf("let go: scroll goes on %v, scrolled %d", cmd != nil, m.ChatScroll)
+	}
+	if got, want := m.selText(), modelMouseLinesText(20, last); got != want {
+		t.Errorf("copied %q, want %q", got, want)
+	}
+}
+
+// A drag held above the chat, over the IDE, scrolls it up; back inside, the scroll stops.
+func TestModelMouseSelectScrollsUp(t *testing.T) {
+	m := modelMouseLines(t, 60)
+	b := m.chatView.box
+	x, y := modelMouseAt(t, m, "line 55")
+	m.Update(tea.MouseClickMsg{X: x + 7, Y: y, Button: tea.MouseLeft})
+	m.View()
+	m.Update(tea.MouseMotionMsg{X: 0, Y: b.Min.Y - 1, Button: tea.MouseLeft})
+	for range 4 {
+		m.View()
+		m.Update(selScrollMsg{})
+	}
+	if m.ChatScroll != 4 {
+		t.Errorf("scrolled %d, want 4", m.ChatScroll)
+	}
+	first := 60 - m.ChatScroll - b.Dy() // on the chat's top row
+	if got, want := m.selText(), modelMouseLinesText(first, 54)+"\nline 55"; got != want {
+		t.Errorf("%q, want %q", got, want)
+	}
+	m.Update(tea.MouseMotionMsg{X: x, Y: b.Min.Y + 1, Button: tea.MouseLeft})
+	m.View()
+	if _, cmd := m.Update(selScrollMsg{}); cmd != nil || m.ChatScroll != 4 {
+		t.Errorf("back inside: scroll goes on %v, scrolled %d", cmd != nil, m.ChatScroll)
+	}
+}
+
+// The wheel turned during a drag scrolls the chat under it: the selection's end stays under the
+// mouse and takes in what came up.
+func TestModelMouseSelectWheel(t *testing.T) {
+	m := modelMouseLines(t, 60)
+	x, y := modelMouseAt(t, m, "line 50")
+	m.Update(tea.MouseClickMsg{X: x + 6, Y: y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: x, Y: y, Button: tea.MouseLeft})
+	m.View()
+	m.Update(tea.MouseWheelMsg{X: x, Y: y, Button: tea.MouseWheelUp})
+	m.View()
+	if got, want := m.selText(), modelMouseLinesText(47, 50); got != want {
+		t.Errorf("%q, want %q", got, want)
+	}
+}
+
+// With the IDE gone from a low window, the chat starts at the top of the screen: a drag held on its
+// top row scrolls it up, once the mouse has left the row of the press.
+func TestModelMouseSelectScrollsUpTopRow(t *testing.T) {
+	m := modelMouseLines(t, 60)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 12})
+	m.View()
+	if b := m.chatView.box; b.Min.Y != 0 {
+		t.Fatalf("the chat starts on row %d", b.Min.Y)
+	}
+	x, y := modelMouseAt(t, m, "line 57")
+	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: x, Y: 1, Button: tea.MouseLeft})
+	m.View()
+	if _, cmd := m.Update(tea.MouseMotionMsg{X: x, Y: 0, Button: tea.MouseLeft}); cmd == nil {
+		t.Fatal("on the top row, no scroll started")
+	}
+	m.View()
+	m.Update(selScrollMsg{})
+	if m.ChatScroll != 1 {
+		t.Errorf("scrolled %d, want 1", m.ChatScroll)
+	}
+}
+
+// Far above the chat, a frame scrolls at most selScrollMax lines; at the top, the scroll stops.
+func TestModelMouseSelectScrollsUpFast(t *testing.T) {
+	m := modelMouseLines(t, 30)
+	b := m.chatView.box
+	if b.Min.Y <= selScrollMax {
+		t.Fatalf("the chat starts on row %d: no room above it", b.Min.Y)
+	}
+	x, y := modelMouseAt(t, m, "line 29")
+	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: x, Y: 0, Button: tea.MouseLeft})
+	m.View()
+	m.Update(selScrollMsg{})
+	if m.ChatScroll != selScrollMax {
+		t.Errorf("scrolled %d, want %d", m.ChatScroll, selScrollMax)
+	}
+	m.View()
+	if _, cmd := m.Update(selScrollMsg{}); cmd == nil || m.ChatScroll != m.chatMax {
+		t.Fatalf("to the top: scrolled %d of %d, goes on %v", m.ChatScroll, m.chatMax, cmd != nil)
+	}
+	m.View()
+	if _, cmd := m.Update(selScrollMsg{}); cmd != nil {
+		t.Error("at the top, the scroll goes on")
+	}
+	if got := m.selText(); got != modelMouseLinesText(0, 28)+"\nl" {
+		t.Errorf("%q", got)
+	}
+}
+
+// The window lowered during a drag: the chat may leave the screen, or nothing shows, too small;
+// the drag goes on, and the release copies what it held if the chat shows it, else nothing. Back
+// to its height, the chat shows it again. Narrower, the lines wrap anew: the selection goes.
+func TestModelMouseSelectResized(t *testing.T) {
+	for _, size := range [][2]int{{100, 20}, {100, 16}, {100, 6}, {100, 30}} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			m := modelMouseLines(t, 60)
+			x, y := modelMouseAt(t, m, "line 58")
+			m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+			m.Update(tea.MouseMotionMsg{X: x + 6, Y: y + 1, Button: tea.MouseLeft})
+			m.View()
+			m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+			m.View()
+			m.Update(tea.MouseMotionMsg{X: 99, Y: size[1] - 1, Button: tea.MouseLeft})
+			m.Update(selScrollMsg{})
+			m.View()
+			shown := !m.chatView.box.Empty()
+			m.Update(tea.MouseReleaseMsg{X: 99, Y: size[1] - 1, Button: tea.MouseLeft})
+			if got, want := m.selText(), map[bool]string{true: "line 58\nline 59", false: ""}[shown]; got != want {
+				t.Errorf("chat shown %v: copied %q, want %q", shown, got, want)
+			}
+			if size[1] == 30 && !shown {
+				t.Error("the chat is not back")
+			}
+		})
+	}
+	m := modelMouseLines(t, 60)
+	x, y := modelMouseAt(t, m, "line 58")
+	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: x + 6, Y: y + 1, Button: tea.MouseLeft})
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 30})
+	if _, cmd := m.Update(tea.MouseReleaseMsg{X: x, Y: y, Button: tea.MouseLeft}); cmd != nil || m.sel.drag {
+		t.Errorf("narrower: copy %v, selecting %v", cmd != nil, m.sel.drag)
+	}
+}
+
+// A popup over a drag held past the chat stops its scroll, and the release copies nothing: the
+// popup hid it.
+func TestModelMouseSelectUnderPopup(t *testing.T) {
+	m := modelMouseLines(t, 60)
+	m.scrollChat(20)
+	m.View()
+	x, y := modelMouseAt(t, m, "line 35")
+	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: x, Y: m.chatView.box.Max.Y, Button: tea.MouseLeft})
+	modelEvents(m, protocol.PermissionRequest{RequestID: "p", ToolName: "Bash", Input: map[string]any{"command": "ls"}})
+	m.View()
+	if _, cmd := m.Update(selScrollMsg{}); cmd != nil || m.ChatScroll != 20 {
+		t.Errorf("under the popup: scroll goes on %v, scrolled %d", cmd != nil, m.ChatScroll)
+	}
+	if _, cmd := m.Update(tea.MouseReleaseMsg{X: x, Y: y, Button: tea.MouseLeft}); cmd != nil {
+		t.Error("the release copied")
+	}
+}
+
+// Over a short chat the rows are blank: a drag from one takes its first line from the start. In
+// a chat with nothing in it, a drag copies nothing.
+func TestModelMouseSelectShortChat(t *testing.T) {
+	m, _ := modelMouseNew(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 14})
+	m.Chat = []ChatEntry{{Kind: AssistantEntry, Text: "first line of the reply here"}, {Kind: AssistantEntry, Text: "second"}}
+	_, y := modelMouseAt(t, m, "first line")
+	if b := m.chatView.box; b.Min.Y >= y {
+		t.Fatalf("no blank row over the chat: it starts on %d, the text on %d", b.Min.Y, y)
+	}
+	m.Update(tea.MouseClickMsg{X: 20, Y: m.chatView.box.Min.Y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: 99, Y: y + 1, Button: tea.MouseLeft})
+	m.View()
+	if got := m.selText(); got != "first line of the reply here\nsecond" {
+		t.Errorf("%q", got)
+	}
+
+	m, _ = modelMouseNew(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 14})
+	m.View()
+	if m.chatView.box.Empty() {
+		t.Fatal("no chat on screen")
+	}
+	b := m.chatView.box
+	m.Update(tea.MouseClickMsg{X: b.Min.X, Y: b.Min.Y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: b.Max.X - 1, Y: b.Max.Y - 1, Button: tea.MouseLeft})
+	m.View()
+	if _, cmd := m.Update(tea.MouseReleaseMsg{X: b.Max.X - 1, Y: b.Max.Y - 1, Button: tea.MouseLeft}); cmd != nil {
+		t.Error("an empty chat copied")
+	}
+}
+
+// modelMouseDragChat drags over the whole of a short chat, from the top-left cell of its box to the
+// bottom-right one, and returns what it selected.
+func modelMouseDragChat(m *Model) string {
+	b := m.chatView.box
+	m.Update(tea.MouseClickMsg{X: b.Min.X, Y: b.Min.Y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: b.Max.X - 1, Y: b.Max.Y - 1, Button: tea.MouseLeft})
+	m.View()
+	return m.selText()
+}
+
+// A prompt that wraps is copied a row per row, without its time.
+func TestModelMouseSelectWrapped(t *testing.T) {
+	m, _ := modelMouseNew(t)
+	long := strings.Repeat("word ", 30)
+	m.Chat = []ChatEntry{{Kind: UserEntry, Text: long, At: modelT0}}
+	m.View()
+	got := modelMouseDragChat(m)
+	if rows := strings.Split(got, "\n"); len(rows) < 2 || strings.Contains(got, modelT0.Format("15:04")) ||
+		strings.Join(strings.Fields(got), " ") != strings.TrimSpace(long) {
+		t.Errorf("%q", got)
+	}
+}
+
+// A character is taken by the column it starts on, a wide one whole, as the screen lights it.
+func TestSelCut(t *testing.T) {
+	line := "ab世界" + styleDim.Render("cd你好") + "ef"
+	for _, c := range []struct {
+		x0, x1 int
+		want   string
+	}{{0, 2, "ab"}, {3, 5, "界"}, {2, 4, "世"}, {2, 6, "世界"}, {7, 11, "d你好"}, {12, 99, "ef"}, {50, 60, ""}} {
+		if got := selCut(line, c.x0, c.x1); got != c.want {
+			t.Errorf("[%d, %d): %q, want %q", c.x0, c.x1, got, c.want)
+		}
+	}
+	// Measured as the screen measures them: a keycap takes two columns, a Thai letter with its
+	// mark one.
+	for _, c := range [][2]string{{"1️⃣ab", "a"}, {"กำab", "a"}} {
+		if got := selCut(c[0], ansi.StringWidth(c[0])-2, ansi.StringWidth(c[0])-1); got != c[1] {
+			t.Errorf("%q: %q, want %q", c[0], got, c[1])
+		}
+	}
+}
+
+// The chat gone from the screen during a drag and back, the selection holds what it held.
+func TestModelMouseSelectChatBack(t *testing.T) {
+	m := modelMouseLines(t, 60)
+	x, y := modelMouseAt(t, m, "line 58")
+	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: 99, Y: y + 1, Button: tea.MouseLeft})
+	m.View()
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 16})
+	if m.View(); !m.chatView.box.Empty() {
+		t.Fatal("the chat stays on screen")
+	}
+	m.Update(tea.MouseMotionMsg{X: 3, Y: 3, Button: tea.MouseLeft})
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.View()
+	m.Update(tea.MouseReleaseMsg{X: 3, Y: 3, Button: tea.MouseLeft})
+	if got := m.selText(); got != "line 58\nline 59" {
+		t.Errorf("%q", got)
+	}
+}
+
+// The window lowered during a drag, the chat takes fewer rows: what it selects past them is lit
+// nowhere else, the prompt under it least of all.
+func TestModelMouseSelectLowered(t *testing.T) {
+	m := modelMouseLines(t, 60)
+	m.scrollChat(20)
+	m.View()
+	b := m.chatView.box
+	x, y := modelMouseAt(t, m, "line 30")
+	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: 99, Y: b.Max.Y - 1, Button: tea.MouseLeft})
+	m.View()
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 26})
+	v := m.View().Content
+	r, g, bl, _ := theme.SelBg.RGBA()
+	lit := fmt.Sprintf("48;2;%d;%d;%d", r>>8, g>>8, bl>>8)
+	rows := strings.Split(v, "\n")
+	for y := m.chatView.box.Max.Y; y < len(rows); y++ {
+		if strings.Contains(rows[y], lit) {
+			t.Errorf("row %d under the chat is lit: %q", y, ansi.Strip(rows[y]))
+		}
+	}
+	if !strings.Contains(v, lit) {
+		t.Error("nothing lit")
+	}
+}
+
+// A line's blanks after its text stay out of the copy: a code block pads its lines.
+func TestModelMouseSelectTrims(t *testing.T) {
+	m, _ := modelMouseNew(t)
+	m.Chat = []ChatEntry{{Kind: AssistantEntry, Text: "```\nx := 1\nlonger := 2\n```"}}
+	m.View()
+	got := modelMouseDragChat(m)
+	if !strings.Contains(got, "longer := 2") {
+		t.Fatalf("the code is not selected: %q", got)
+	}
+	for _, row := range strings.Split(got, "\n") {
+		if strings.HasSuffix(row, " ") {
+			t.Errorf("%q ends in blanks", row)
+		}
+	}
+}
+
+// The chat gone from the screen during a drag, nothing is lit where it was: the prompt took its rows.
+func TestModelMouseSelectChatGoneUnlit(t *testing.T) {
+	m := modelMouseLines(t, 26)
+	x, y := modelMouseAt(t, m, "line 16")
+	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: 99, Y: y + 2, Button: tea.MouseLeft})
+	m.View()
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
+	v := m.View().Content
+	if !m.chatView.box.Empty() {
+		t.Fatal("the chat stays on screen")
+	}
+	r, g, bl, _ := theme.SelBg.RGBA()
+	if lit := fmt.Sprintf("48;2;%d;%d;%d", r>>8, g>>8, bl>>8); strings.Contains(v, lit) {
+		t.Error("lit with no chat on screen")
+	}
+}
+
+// Over the completions the chat does not scroll under a drag.
+func TestModelMouseSelectUnderCompletions(t *testing.T) {
+	m := modelMouseLines(t, 60)
+	m.scrollChat(20)
+	m.View()
+	x, y := modelMouseAt(t, m, "line 30")
+	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: x, Y: m.chatView.box.Max.Y, Button: tea.MouseLeft})
+	m.Suggest = []protocol.Command{{Name: "help"}}
+	m.View()
+	if _, cmd := m.Update(selScrollMsg{}); cmd != nil || m.ChatScroll != 20 {
+		t.Errorf("scroll goes on %v, scrolled %d", cmd != nil, m.ChatScroll)
+	}
+}
+
+// The window losing focus during a drag held past the chat's edge stops its scroll.
+func TestModelMouseSelectScrollStopsOnBlur(t *testing.T) {
+	m := modelMouseLines(t, 60)
+	m.scrollChat(20)
+	m.View()
+	x, y := modelMouseAt(t, m, "line 35")
+	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	if _, cmd := m.Update(tea.MouseMotionMsg{X: x, Y: m.chatView.box.Max.Y, Button: tea.MouseLeft}); cmd == nil {
+		t.Fatal("held below the chat, no scroll started")
+	}
+	m.Update(tea.BlurMsg{})
+	m.View()
+	if _, cmd := m.Update(selScrollMsg{}); cmd != nil || m.ChatScroll != 20 {
+		t.Errorf("blurred: scroll goes on %v, scrolled %d", cmd != nil, m.ChatScroll)
+	}
+}
+
+// With the chat at the top of the screen, a drag along its top row from a press on it selects the
+// line, it does not scroll; once the mouse has left the row and is back, held there it scrolls.
+func TestModelMouseSelectTopRowFromPress(t *testing.T) {
+	m := modelMouseLines(t, 60)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 12})
+	m.View()
+	b := m.chatView.box
+	if b.Min.Y != 0 {
+		t.Fatalf("the chat starts on row %d", b.Min.Y)
+	}
+	m.Update(tea.MouseClickMsg{X: b.Min.X, Y: 0, Button: tea.MouseLeft})
+	for _, x := range []int{b.Min.X + 2, b.Min.X + 4} {
+		if _, cmd := m.Update(tea.MouseMotionMsg{X: x, Y: 0, Button: tea.MouseLeft}); cmd != nil {
+			t.Fatalf("along the row of the press, a scroll started at column %d", x)
+		}
+	}
+	m.View()
+	if got := m.selText(); got != "line" || m.ChatScroll != 0 {
+		t.Errorf("selected %q, scrolled %d: want \"line\", 0", got, m.ChatScroll)
+	}
+	m.Update(tea.MouseMotionMsg{X: b.Min.X, Y: 1, Button: tea.MouseLeft})
+	m.View()
+	if _, cmd := m.Update(tea.MouseMotionMsg{X: b.Min.X, Y: 0, Button: tea.MouseLeft}); cmd == nil {
+		t.Error("back on the top row after leaving it, no scroll started")
+	}
+}
+
+// A drag held below the chat at its tail has nothing to scroll: the scroll stops there instead of
+// ticking on, and the next motion of the mouse starts it again once there is.
+func TestModelMouseSelectScrollStopsAtTail(t *testing.T) {
+	m := modelMouseLines(t, 60)
+	m.scrollChat(2)
+	m.View()
+	b := m.chatView.box
+	x, y := modelMouseAt(t, m, "line 52")
+	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	if _, cmd := m.Update(tea.MouseMotionMsg{X: x, Y: b.Max.Y, Button: tea.MouseLeft}); cmd == nil {
+		t.Fatal("held below the chat, no scroll started")
+	}
+	for i := 0; ; i++ {
+		m.View()
+		if _, cmd := m.Update(selScrollMsg{}); cmd == nil {
+			break
+		} else if i > 5 {
+			t.Fatal("the scroll never stopped")
+		}
+	}
+	if m.ChatScroll != 0 || m.selTick {
+		t.Errorf("at the tail: scrolled %d, a frame on the way %v", m.ChatScroll, m.selTick)
+	}
+	m.View()
+	if _, cmd := m.Update(tea.MouseMotionMsg{X: x + 1, Y: b.Max.Y, Button: tea.MouseLeft}); cmd != nil {
+		t.Error("at the tail, a motion started the scroll")
+	}
+	m.scrollChat(5)
+	m.View()
+	if _, cmd := m.Update(tea.MouseMotionMsg{X: x + 2, Y: b.Max.Y, Button: tea.MouseLeft}); cmd == nil {
+		t.Error("off the tail, a motion did not start the scroll")
+	}
+}
+
+// The window narrowed after the release leaves the copy and its note: only a drag still going loses
+// what it held.
+func TestModelMouseSelectResizedAfterRelease(t *testing.T) {
+	m := modelMouseLines(t, 60)
+	x, y := modelMouseAt(t, m, "line 58")
+	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: x + 6, Y: y + 1, Button: tea.MouseLeft})
+	m.View()
+	if _, cmd := m.Update(tea.MouseReleaseMsg{X: x + 6, Y: y + 1, Button: tea.MouseLeft}); cmd == nil {
+		t.Fatal("the release copied nothing")
+	}
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 30})
+	if m.sel.released.IsZero() || m.sel.noted(m.clock()) == 0 {
+		t.Errorf("narrower after the copy: the note of it is gone: %+v", m.sel)
 	}
 }

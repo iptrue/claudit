@@ -62,6 +62,7 @@ type Model struct {
 
 	chatMax    int               // largest useful ChatScroll, written by View
 	chatLines  chatCache         // drawn chat entries, kept by View
+	chatView   chatView          // the chat as the last frame drew it, written by View
 	zones      []zone            // what clicks act on, written by View
 	sel        selection         // the text the mouse drags over; View writes what it covers
 	noteText   string            // what the status line's last note said in place of the hints, besides a copy's
@@ -72,6 +73,7 @@ type Model struct {
 	inspection *inspection       // the IDE the user is reading during the interaction cooldown
 	ideHeight  int               // IDE height in the last frame before the task list took its rows; -1 before the first frame
 	mouseDown  bool              // a held button protects the view until five seconds after release
+	selTick    bool              // a drag held past the chat's edge scrolls it: a frame of it is on the way
 	send       func(protocol.Outbound)
 	queue      []Popup          // requests waiting behind the open popup
 	behind     string           // the state of main while "waiting for you" covers it
@@ -273,6 +275,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.onDrag = nil
+		if m.sel.chat && msg.Width != m.Width && m.sel.released.IsZero() { // its lines wrap anew: what a drag held is gone; a copy is made already
+			m.sel = selection{}
+		}
 		m.Width, m.Height = msg.Width, msg.Height
 	case tickMsg:
 		m.tick(time.Time(msg))
@@ -327,8 +332,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.onDrag(msg.X, msg.Y)
 			} else {
 				m.dragTo(msg.X, msg.Y)
+				cmd = m.holdSelScroll()
 			}
 		}
+	case selScrollMsg:
+		cmd = m.selScroll()
 	case tea.MouseReleaseMsg:
 		m.onDrag = nil
 		if m.mouseDown {

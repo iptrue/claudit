@@ -50,7 +50,7 @@ func (m *Model) View() tea.View {
 	v.ProgramStatus = m.programStatus()
 	v.ProgressBar = terminalProgress(v.ProgramStatus.State)
 	w, h := m.Width, m.Height
-	m.zones, m.sel.text = nil, ""
+	m.zones, m.sel.text, m.chatView = nil, "", chatView{}
 	if m.tooSmall() {
 		m.onDrag = nil
 		v.SetContent(drawTooSmall(w, h))
@@ -136,8 +136,12 @@ func (m *Model) View() tea.View {
 	chat, chatMax, shown := renderChat(&m.chatLines, entries, w, chatH, m.ChatScroll)
 	m.chatMax = chatMax
 	if tw, _ := drawChatWidths(w); chatH > 0 { // the text past the "›", short of the times
-		box := image.Rect(4, ideH, 2+tw, ideH+chatH)
-		m.zones = append(m.zones, zone{y: ideH, w: w, h: chatH,
+		box := image.Rect(2+chatTextCol, ideH, 2+tw, ideH+chatH)
+		m.chatView = chatView{box: box, entries: entries, tw: tw, cache: &m.chatLines}
+		if m.sel.chat {
+			m.sel.box = box
+		}
+		m.zones = append(m.zones, zone{y: ideH, w: w, h: chatH, chat: true,
 			click: func(x, y int) tea.Cmd {
 				call, bang := "", "" // a Bash call or a suggested command
 				var paste func()
@@ -211,16 +215,21 @@ func (m *Model) View() tea.View {
 	case !m.PanelFocus: // the keys go to the agents panel: no caret in the prompt
 		v.Cursor = tea.NewCursor(2+cx, ideH+chatH+len(tasks)+1+cy)
 	}
-	selecting := m.sel.drag && !m.sel.gone && m.sel.out(m.Now) < 1 && m.Popup == nil && !m.ShowHelp
+	selecting := m.sel.drag && !m.sel.gone && m.sel.out(m.Now) < 1 && m.Popup == nil && !m.ShowHelp &&
+		!((m.sel.chat || m.sel.block != "") && m.chatView.box.Empty())
 	if len(under) == 1 && over == nil && !selecting {
 		v.SetContent(drawBlock(base, w, h))
 		return v
 	}
 	c := lipgloss.NewCanvas(w, h).Compose(lipgloss.NewCompositor(under...))
 	if selecting {
-		m.sel.text = drawSelection(c, m.sel, m.sel.lit(m.Now), m.sel.out(m.Now))
+		shift := 0 // the chat's rows are lines of the conversation: on screen as it is scrolled
+		if m.sel.chat {
+			shift = m.chatView.box.Min.Y - m.chatTop()
+		}
+		m.sel.text = drawSelection(c, m.sel, m.sel.lit(m.Now), m.sel.out(m.Now), shift)
 		if m.sel.block != "" {
-			m.sel.text = m.sel.block // a block clicked is copied whole, not as far as the screen shows it
+			m.sel.text = m.sel.block
 		}
 	}
 	if m.Popup != nil || m.ShowHelp {
@@ -257,20 +266,13 @@ func drawDim(c *lipgloss.Canvas) {
 // drawSelection lights the cells of c that s covers in lit, from where the drag began to where it
 // is in reading order within its box, out of 1 gone out, and returns their text: a line per row,
 // without trailing blanks. A row is lit as far as its text goes: its blanks after it stay dark.
-func drawSelection(c *lipgloss.Canvas, s selection, lit color.Color, out float64) string {
-	from, to := s.from, s.to
-	if to.Y < from.Y || to.Y == from.Y && to.X < from.X {
-		from, to = to, from
-	}
+// Row y of s is row y+shift of c; the rows off its box stay out.
+func drawSelection(c *lipgloss.Canvas, s selection, lit color.Color, out float64, shift int) string {
+	from, to := s.ends()
 	var rows []string
-	for y := from.Y; y <= to.Y; y++ {
-		x0, x1 := s.box.Min.X, s.box.Max.X
-		if y == from.Y {
-			x0 = from.X
-		}
-		if y == to.Y {
-			x1 = to.X + 1
-		}
+	for y := max(from.Y, s.box.Min.Y-shift); y <= min(to.Y, s.box.Max.Y-1-shift); y++ {
+		x0, x1 := s.span(y)
+		y := y + shift
 		end := x0 // past the row's last character
 		for x := x0; x < x1; x++ {
 			if cell := c.CellAt(x, y); cell != nil && strings.TrimSpace(cell.Content) != "" {
