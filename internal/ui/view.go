@@ -79,6 +79,7 @@ func (m *Model) View() tea.View {
 	// keeps what it shows; it gives the rest, all of them on a screen too low for the IDE.
 	fromIDE := max(min(len(tasks), ideH-todoIDEKeep), len(tasks)-chatH, 0)
 	ideH, chatH = ideH-fromIDE, chatH-(len(tasks)-fromIDE)
+	m.paths.ideHidden(ideH == 0) // a path opens in the IDE: with none, none underlines
 	st := m.ideState()
 	var top string
 	hints := drawHintsPrompt

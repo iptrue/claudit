@@ -131,9 +131,7 @@ type Model struct {
 
 	todo todo // main's task list, shown above the prompt
 
-	paths   *pathCheck                // finds the paths the chat names
-	pathRun func(args []string) error // runs the opener of a path clicked in the chat
-	opening tea.Cmd                   // what a click on a path runs as the button lets go
+	paths *pathCheck // finds the project's files and folders the chat names
 }
 
 type EntryKind int
@@ -255,7 +253,7 @@ func New(send func(protocol.Outbound), cwd string, replay bool) *Model {
 		queueAt:   -1,
 		ideHeight: -1,
 	}
-	m.paths, m.pathRun = newPathCheck(func() string { return m.Sim.State().Root }), pathRunner
+	m.paths = newPathCheck(func() string { return m.Sim.State().Root })
 	m.addCommands(nil)
 	m.sync()
 	return m
@@ -299,8 +297,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.pasted(msg)
 	case bangDoneMsg:
 		m.bangDone(msg)
-	case pathOpenedMsg:
-		m.pathOpened(msg)
 	case pathsSeenMsg:
 		m.paths.answer(msg)
 	case tea.KeyPressMsg:
@@ -340,7 +336,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.onRelease()
 		}
 		m.onRelease = nil
-		cmd, m.opening = tea.Batch(m.copySelection(), m.opening), nil
+		cmd = m.copySelection()
 	case tea.FocusMsg:
 		m.Away = false
 	case tea.BlurMsg:

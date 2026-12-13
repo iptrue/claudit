@@ -17,17 +17,18 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-// chatPathNew is a path check of a project in a folder of its own, with a home of its own, at a
-// clock the test moves; the files named are made in the project.
+// chatPathNew is a path check of a project in folder "proj" of a home of its own, at a clock the
+// test moves; the files named are made in the project, and a file of the home outside it.
 func chatPathNew(t *testing.T, files ...string) (p *pathCheck, root string, now *time.Time) {
 	t.Helper()
-	root, home := t.TempDir(), t.TempDir()
+	home := t.TempDir()
+	root = chatPathMake(t, home, "proj/")
 	for _, f := range files {
 		chatPathMake(t, root, f)
 	}
 	chatPathMake(t, home, "notes/x.md")
 	at := modelT0
-	p = &pathCheck{root: func() string { return root }, now: func() time.Time { return at }, home: home, seen: map[string]pathSeen{},
+	p = &pathCheck{root: func() string { return root }, now: func() time.Time { return at }, home: home, inRoot: root, seen: map[string]pathSeen{},
 		wanted: map[string]bool{}, looking: map[string]bool{}, hung: map[string]time.Time{}, stats: &sync.Map{}}
 	return p, root, &at
 }
@@ -102,21 +103,15 @@ func chatPathUnderlined(line string) string {
 	return b.String()
 }
 
-// A reply names files by absolute paths, from home, relative to the project and with the line
-// they mean; the punctuation after them is not a part of them, and a path not there is no link.
+// A reply names the project's files by absolute paths, from home, relative to the project and
+// with the line they mean; the punctuation after them is not a part of them, and a path not there,
+// outside the project, or of a folder, is no link.
 func TestChatPathWords(t *testing.T) {
 	p, root, _ := chatPathNew(t, "internal/ui/chat.go", "out/")
-	abs := filepath.ToSlash(filepath.Join(root, "out"))
-	text := "See `~/notes/x.md`, internal/ui/chat.go:590: and (internal/ui/chat.go:12:3). Not ./gone/file.txt, nor and/or, nor https://example.com/out, nor ~root/x, / or ./ alone."
-	if runtime.GOOS != "windows" { // a path of Windows starts with its drive
-		text += "\nThe folder: " + abs + "."
-	}
+	text := "See `~/proj/internal/ui/chat.go`, internal/ui/chat.go:590: and (internal/ui/chat.go:12:3). Not ~/notes/x.md, ./gone/file.txt, nor and/or, nor https://example.com/out, nor ~root/x, / or ./ alone."
+	text += "\nThe folders: out/ and " + filepath.ToSlash(filepath.Join(root, "out")) + " and ~/proj/internal/ui/."
 	_, links := chatPathDraw(p, ChatEntry{Kind: AssistantEntry, Text: text}, 200)
-	want := []string{"internal/ui/chat.go:12:3", "internal/ui/chat.go:590", "~/notes/x.md"}
-	if runtime.GOOS != "windows" {
-		want = append(want, abs)
-		slices.Sort(want)
-	}
+	want := []string{"internal/ui/chat.go:12:3", "internal/ui/chat.go:590", "~/proj/internal/ui/chat.go"}
 	if got := chatPathShown(links); !slices.Equal(got, want) {
 		t.Fatalf("links to %q, want %q", got, want)
 	}
@@ -130,8 +125,8 @@ func TestChatPathWords(t *testing.T) {
 			if l.to.line != ":12:3" {
 				t.Errorf("%q names line %q", l.to.shown, l.to.line)
 			}
-		case "~/notes/x.md":
-			if l.to.path != filepath.Join(p.home, "notes", "x.md") || l.to.line != "" {
+		case "~/proj/internal/ui/chat.go":
+			if l.to.path != filepath.Join(root, "internal", "ui", "chat.go") || l.to.line != "" {
 				t.Errorf("%q leads to %q at %q", l.to.shown, l.to.path, l.to.line)
 			}
 		}
@@ -284,45 +279,182 @@ func TestChatPathLater(t *testing.T) {
 	}
 }
 
-// A share on another machine is never looked at: on Windows that reaches the network and hands
-// it the user's credentials. A stream of a file on Windows is no path either.
-func TestPathResolveRejects(t *testing.T) {
-	p, root, _ := chatPathNew(t)
-	for _, w := range []string{"//h/s/x", `\\h\s\x`, "//see/x"} {
-		if to, ok := p.resolve(w, root); ok {
-			t.Errorf("%q names %q", w, to.path)
-		}
-	}
-}
-
-// pathWindowsT reads paths as Windows does, whatever the system, until the test ends.
-func pathWindowsT(t *testing.T, on bool) {
+// chatPathLooks notes the paths pathLstat looks at until the test ends.
+func chatPathLooks(t *testing.T) *[]string {
 	t.Helper()
-	was := pathWindows
-	t.Cleanup(func() { pathWindows = was })
-	pathWindows = on
+	var mu sync.Mutex
+	looked := new([]string)
+	lstat := pathLstat
+	t.Cleanup(func() { pathLstat = lstat })
+	pathLstat = func(path string) (os.FileInfo, error) {
+		mu.Lock()
+		*looked = append(*looked, path)
+		mu.Unlock()
+		return lstat(path)
+	}
+	return looked
 }
 
-// As Windows reads paths, a device's path ("\\??\", "/??/") reaches a share as "\\" does, a drive
-// without a slash after it is the folder the drive is in now, and a ":" past the drive is a
-// stream of a file: none is a path.
-func TestPathResolveWindowsRules(t *testing.T) {
-	pathWindowsT(t, true)
+// A path outside the project names nothing and is never looked at, there as it is: one that
+// climbs out, one in another folder, a share on another machine, which Windows would reach over
+// the network, handing it the user's credentials, and a device's path that reaches one. Nor is
+// the project itself, a drive without a slash after it, or a ":" past the drive, a stream of a
+// file on Windows.
+func TestChatPathOutside(t *testing.T) {
 	p, root, _ := chatPathNew(t)
-	for _, w := range []string{`\\??\UNC\h\s\x`, "/??/UNC/h/s/x", "/??/GLOBALROOT/Device/Mup/h/s/x", `\??/UNC/h/s`,
-		`/\h/s/x`, `\/h/s/x`, "C:foo/x", "x:y/z", "dir/evil.exe::$DATA", "dir/a:b.txt"} {
+	chatPathMake(t, filepath.Dir(root), "sib/x.md")
+	looked := chatPathLooks(t)
+	words := []string{"../sib/x.md", "internal/../../sib/x.md", "./../notes/x.md", "~/notes/x.md",
+		filepath.ToSlash(filepath.Join(filepath.Dir(root), "sib", "x.md")), filepath.ToSlash(root), root + "/",
+		"//h/s/x", `\\h\s\x`, "/??/UNC/h/s/x", `\\??\UNC\h\s\x`, "C:foo/x", "dir/evil.exe::$DATA", "logs/a:b.txt"}
+	if runtime.GOOS == "windows" { // the names it keeps for devices, which a look would open
+		words = append(words, "src/COM1", "docs/CON", "x/NUL.txt", "NUL", "src/NUL")
+	}
+	for _, w := range words {
 		if to, ok := p.resolve(w, root); ok {
 			t.Errorf("%q names %q", w, to.path)
 		}
 	}
+	text := strings.Join(words, " ")
+	if _, links := chatPathDraw(p, ChatEntry{Kind: AssistantEntry, Text: text}, 400); len(links) != 0 {
+		t.Errorf("links to %q", chatPathShown(links))
+	}
+	if len(*looked) != 0 {
+		t.Errorf("looked at %q", *looked)
+	}
 }
 
-// Elsewhere a ":" is a letter of a name like any other.
-func TestPathResolveColon(t *testing.T) {
-	pathWindowsT(t, false)
-	p, root, _ := chatPathNew(t)
-	if to, ok := p.resolve("logs/2026-11-11T10:00.log", root); !ok || to.path != filepath.Join(root, "logs", "2026-11-11T10:00.log") {
-		t.Errorf("a name with a colon names %q, %v", to.path, ok)
+// A name the explorer hides, ".git" or "node_modules", is no part of a path that links: it is
+// not looked at, whether the chat names it or a link leads to it.
+func TestChatPathHidden(t *testing.T) {
+	p, root, _ := chatPathNew(t, ".git/config", "node_modules/x/y.js", "src/.DS_Store", "src/main.go")
+	if err := os.Symlink(filepath.Join(".git", "config"), filepath.Join(root, "cfg.txt")); err != nil {
+		t.Skip("no links here:", err)
+	}
+	looked := chatPathLooks(t)
+	words := []string{".git/config", "node_modules/x/y.js", "src/.DS_Store", "./cfg.txt"}
+	for _, w := range words[:3] {
+		if to, ok := p.resolve(w, root); ok {
+			t.Errorf("%q names %q", w, to.path)
+		}
+	}
+	_, links := chatPathDraw(p, ChatEntry{Kind: AssistantEntry, Text: strings.Join(append(words, "src/main.go"), " ")}, 200)
+	if got := chatPathShown(links); !slices.Equal(got, []string{"src/main.go"}) {
+		t.Errorf("links to %q, want src/main.go alone", got)
+	}
+	for _, path := range *looked {
+		if strings.Contains(path, ".git") || strings.Contains(path, "node_modules") || strings.Contains(path, ".DS_Store") {
+			t.Errorf("looked at %q", path)
+		}
+	}
+}
+
+// A link is followed a name at a time as long as it leads into the project: one that leads out,
+// by its absolute path or by "..", names nothing, and what it leads to is never looked at; a
+// link inside the project leads to its file or folder, and a loop of links to nothing.
+func TestChatPathLinks(t *testing.T) {
+	p, root, _ := chatPathNew(t, "docs/a.md", "sub/")
+	outside := chatPathMake(t, filepath.Dir(root), "sib/secret.md")
+	links := map[string]string{
+		"abs.md":   filepath.Join(root, "docs", "a.md"),
+		"rel.md":   "sub/../docs/a.md",
+		"dirlink":  "docs",
+		"out.md":   outside,
+		"up.md":    "../sib/secret.md",
+		"outdir":   filepath.Dir(outside),
+		"loop.md":  "loop.md",
+		"sub/a.md": "../docs/a.md",
+	}
+	for name, to := range links {
+		if err := os.Symlink(filepath.FromSlash(to), filepath.Join(root, filepath.FromSlash(name))); err != nil {
+			t.Skip("no links here:", err)
+		}
+	}
+	looked := chatPathLooks(t)
+	text := "./abs.md ./rel.md dirlink/a.md dirlink/ dirlink ./out.md ./up.md outdir/secret.md ./loop.md sub/a.md"
+	_, found := chatPathDraw(p, ChatEntry{Kind: AssistantEntry, Text: text}, 200)
+	want := map[string]string{"./abs.md": "docs/a.md", "./rel.md": "docs/a.md", "dirlink/a.md": "docs/a.md", "sub/a.md": "docs/a.md"} // a link to a folder is no link
+	got := map[string]string{}
+	for _, l := range found {
+		rel, _ := filepath.Rel(root, l.to.path)
+		got[l.to.shown] = filepath.ToSlash(rel)
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("links lead to %v, want %v", got, want)
+	}
+	for _, path := range *looked {
+		if _, in := pathUnder(root, path); !in {
+			t.Errorf("looked at %q outside the project", path)
+		}
+	}
+	if len(*looked) == 0 {
+		t.Error("nothing looked at")
+	}
+}
+
+// A ".." in a link's target goes up from the folder the walk is in, after a link of the target's
+// own as well: "inner/../x.md" is next to what "inner" leads to, not next to "inner".
+func TestChatPathLinkDots(t *testing.T) {
+	p, root, _ := chatPathNew(t, "real/deep/d.md", "real/x.md", "a/")
+	outside := chatPathMake(t, filepath.Dir(root), "sib/secret.md")
+	links := map[string]string{
+		"a/inner":  "../real/deep",
+		"a/l.md":   "inner/../x.md",
+		"a/up.md":  "inner/../../../sib/secret.md",
+		"a/abs.md": root + "/a/../real/x.md", // a ".." in an absolute target: not followed
+		"a/in.md":  filepath.Join(root, "real", "x.md"),
+	}
+	for name, to := range links {
+		if err := os.Symlink(filepath.FromSlash(to), filepath.Join(root, filepath.FromSlash(name))); err != nil {
+			t.Skip("no links here:", err)
+		}
+	}
+	looked := chatPathLooks(t)
+	_, found := chatPathDraw(p, ChatEntry{Kind: AssistantEntry, Text: "a/l.md a/up.md a/abs.md a/in.md a/inner/d.md"}, 200)
+	got := map[string]string{}
+	for _, l := range found {
+		rel, _ := filepath.Rel(root, l.to.path)
+		got[l.to.shown] = filepath.ToSlash(rel)
+	}
+	want := map[string]string{"a/l.md": "real/x.md", "a/in.md": "real/x.md", "a/inner/d.md": "real/deep/d.md"}
+	if !maps.Equal(got, want) {
+		t.Errorf("links lead to %v, want %v", got, want)
+	}
+	for _, path := range *looked {
+		if _, in := pathUnder(root, path); !in || path == outside {
+			t.Errorf("looked at %q outside the project", path)
+		}
+	}
+}
+
+// A path found more than pathTTL ago goes on showing what it was, while it is looked for again,
+// not blinking away until the look answers; what the look finds shows when it does.
+func TestChatPathStale(t *testing.T) {
+	p, root, now := chatPathNew(t, "out/a.png")
+	c := &chatCache{paths: p}
+	e := ChatEntry{Kind: AssistantEntry, Text: "Wrote out/a.png"}
+	if lines := chatPathSettle(p, func() []string { return c.draw(0, e, 60) }); chatPathUnderlined(lines[0]) != "out/a.png" {
+		t.Fatalf("not underlined: %q", lines)
+	}
+	*now = now.Add(pathTTL)
+	e.Text += " and more" // the reply streams on: the entry is drawn anew
+	if lines := c.draw(0, e, 60); chatPathUnderlined(lines[0]) != "out/a.png" {
+		t.Errorf("the underline is gone while the path is looked for again: %q", lines)
+	}
+	look := p.ask()
+	if look == nil {
+		t.Fatal("the path is not looked for again")
+	}
+	p.answer(pathsSeenMsg{root: root}) // a look that found nothing answers meanwhile
+	if lines := c.draw(0, e, 60); chatPathUnderlined(lines[0]) != "out/a.png" {
+		t.Errorf("the underline is gone after another look answered: %q", lines)
+	}
+	if err := os.Remove(filepath.Join(root, "out", "a.png")); err != nil {
+		t.Fatal(err)
+	}
+	p.answer(look().(pathsSeenMsg))
+	if lines := c.draw(0, e, 60); chatPathUnderlined(lines[0]) != "" || len(c.marks[0].links) != 0 {
+		t.Errorf("a file gone is underlined after the look: %q", lines)
 	}
 }
 
@@ -332,14 +464,14 @@ func TestChatPathHung(t *testing.T) {
 	p, _, now := chatPathNew(t, "out/a.png")
 	hold := make(chan struct{})
 	release := sync.OnceFunc(func() { close(hold) })
-	stat, deadline := pathStat, pathDeadline
-	t.Cleanup(func() { release(); pathStat, pathDeadline = stat, deadline })
+	lstat, deadline := pathLstat, pathDeadline
+	t.Cleanup(func() { release(); pathLstat, pathDeadline = lstat, deadline })
 	pathDeadline = 50 * time.Millisecond
-	pathStat = func(path string) (os.FileInfo, error) {
+	pathLstat = func(path string) (os.FileInfo, error) {
 		if strings.Contains(path, "mnt") {
 			<-hold
 		}
-		return os.Stat(path)
+		return lstat(path)
 	}
 	c := &chatCache{paths: p}
 	e := ChatEntry{Kind: AssistantEntry, Text: "See mnt/dead/x.md and out/a.png"}
@@ -385,13 +517,13 @@ func chatPathStatRuns(p *pathCheck) bool {
 // At most pathSlots stats run at once, a dead mount's among them; a path a look did not start by
 // its deadline is not taken for hung, and is looked for again.
 func TestChatPathPool(t *testing.T) {
-	p, _, _ := chatPathNew(t)
+	p, root, _ := chatPathNew(t)
 	hold := make(chan struct{})
 	var running, most atomic.Int32
-	stat, deadline, slots := pathStat, pathDeadline, pathSlots
-	t.Cleanup(func() { close(hold); pathStat, pathDeadline, pathSlots = stat, deadline, slots })
+	lstat, deadline, slots := pathLstat, pathDeadline, pathSlots
+	t.Cleanup(func() { close(hold); pathLstat, pathDeadline, pathSlots = lstat, deadline, slots })
 	pathDeadline, pathSlots = 30*time.Millisecond, make(chan struct{}, 4)
-	pathStat = func(string) (os.FileInfo, error) {
+	pathLstat = func(string) (os.FileInfo, error) {
 		n := running.Add(1)
 		for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
 		}
@@ -400,7 +532,7 @@ func TestChatPathPool(t *testing.T) {
 		return nil, os.ErrNotExist
 	}
 	for i := range 20 {
-		p.wanted[fmt.Sprintf("/dead/%02d", i)] = true
+		p.wanted[filepath.Join(root, "dead", fmt.Sprintf("%02d", i))] = true
 	}
 	msg := p.ask()().(pathsSeenMsg)
 	if most.Load() != 4 || len(msg.hung) != 4 || len(msg.queued) != 16 {
@@ -418,14 +550,14 @@ func TestChatPathHungExpires(t *testing.T) {
 	p, _, now := chatPathNew(t)
 	p.hung["/dead"], p.hung["/stuck"] = *now, *now
 	p.stats.Store("/stuck", true)
-	if there, known := p.there("/dead"); there || !known || p.wanted["/dead"] {
-		t.Errorf("a hung path is %v, known %v, asked for %v", there, known, p.wanted["/dead"])
+	if f, known, _ := p.there("/dead"); f.there || !known || p.wanted["/dead"] {
+		t.Errorf("a hung path is %v, known %v, asked for %v", f.there, known, p.wanted["/dead"])
 	}
 	*now = now.Add(pathHungTTL)
-	if _, known := p.there("/dead"); known || !p.wanted["/dead"] {
+	if _, known, _ := p.there("/dead"); known || !p.wanted["/dead"] {
 		t.Error("a hung path is not looked for again a minute later")
 	}
-	if _, known := p.there("/stuck"); !known || p.wanted["/stuck"] {
+	if _, known, _ := p.there("/stuck"); !known || p.wanted["/stuck"] {
 		t.Error("a path is looked for again while its stat runs")
 	}
 }
@@ -433,16 +565,50 @@ func TestChatPathHungExpires(t *testing.T) {
 // Each stat has its deadline from when it starts: a stat that waits for a slot, then takes less
 // than the deadline, is no hung one.
 func TestChatPathDeadlineEach(t *testing.T) {
-	p, _, _ := chatPathNew(t)
-	stat, deadline, slots := pathStat, pathDeadline, pathSlots
-	t.Cleanup(func() { pathStat, pathDeadline, pathSlots = stat, deadline, slots })
+	p, root, _ := chatPathNew(t)
+	lstat, deadline, slots := pathLstat, pathDeadline, pathSlots
+	t.Cleanup(func() { pathLstat, pathDeadline, pathSlots = lstat, deadline, slots })
 	pathDeadline, pathSlots = 400*time.Millisecond, make(chan struct{}, 1)
-	pathStat = func(string) (os.FileInfo, error) {
+	pathLstat = func(string) (os.FileInfo, error) {
 		time.Sleep(250 * time.Millisecond)
 		return nil, os.ErrNotExist
 	}
-	p.wanted["/a"], p.wanted["/b"] = true, true
+	p.wanted[filepath.Join(root, "a")], p.wanted[filepath.Join(root, "b")] = true, true
 	if msg := p.ask()().(pathsSeenMsg); len(msg.found) != 2 || len(msg.hung) != 0 {
 		t.Errorf("found %v, hung %q", msg.found, msg.hung)
+	}
+}
+
+// What was found in one project holds not in another: a link that leads inside the old project
+// but out of the new one is no link there, a look in the old project answering late among it.
+func TestChatPathRootChange(t *testing.T) {
+	p, root, now := chatPathNew(t, "docs/a.md", "sub/")
+	sub := filepath.Join(root, "sub")
+	if err := os.Symlink(filepath.Join("..", "docs", "a.md"), filepath.Join(sub, "l.md")); err != nil {
+		t.Skip("no links here:", err)
+	}
+	cur := root
+	p.root = func() string { return cur }
+	e := ChatEntry{Kind: AssistantEntry, Text: "See " + filepath.ToSlash(filepath.Join(sub, "l.md"))}
+	if _, links := chatPathDraw(p, e, 400); len(links) != 1 {
+		t.Fatalf("in the old project: links %+v", links)
+	}
+	cur = sub
+	at := &chatCache{paths: p}
+	if chatPathSettle(p, func() []string { return at.draw(0, e, 400) }); len(at.marks[0].links) != 0 {
+		t.Errorf("what was found a moment ago in the old project is a link in the new one: %+v", at.marks[0].links)
+	}
+	cur = root
+	*now = now.Add(pathTTL)
+	(&chatCache{paths: p}).draw(0, e, 400)
+	late := p.ask()
+	cur = sub
+	c := &chatCache{paths: p}
+	c.draw(0, e, 400)
+	if p.answer(late().(pathsSeenMsg)); len(p.seen) != 0 {
+		t.Errorf("a look in the old project holds in the new one: %v", p.seen)
+	}
+	if chatPathSettle(p, func() []string { return c.draw(0, e, 400) }); len(c.marks[0].links) != 0 {
+		t.Errorf("in the new project: links %+v", c.marks[0].links)
 	}
 }
