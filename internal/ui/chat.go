@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
@@ -150,9 +151,10 @@ func renderChat(cache *chatCache, entries []ChatEntry, width, height, scroll int
 		var l string
 		shown[i] = chatRow{-1, -1}
 		if i >= top {
-			l, shown[i] = "  "+lines[from+i-top], owners[from+i-top]
-			if at := times[from+i-top]; at != "" {
-				l = "  " + drawFit(lines[from+i-top], tw) + "  " + at
+			k := from + i - top
+			l, shown[i] = "  "+lines[k], owners[k]
+			if at := times[k]; at != "" {
+				l = "  " + drawFit(lines[k], tw) + "  " + at
 			}
 		}
 		rows[i] = drawFit(l, width)
@@ -221,7 +223,7 @@ func drawEntryHits(e ChatEntry, w int) ([]string, []pasteHit) {
 		if e.Bash {
 			lines = drawStyled(drawDense(drawWrap(e.Text, w-2)), styleBash.Render)
 		} else {
-			lines = drawDense(drawMarkdown(e.Text, w-2))
+			lines, _ = drawReply(e.Text, w-2)
 		}
 		for i, l := range lines {
 			gutter := "  "
@@ -330,6 +332,38 @@ func drawPrompt(e ChatEntry, w int) (lines []string, spans []pasteSpan) {
 		lines = append(lines, l)
 	}
 	return lines, spans
+}
+
+// drawReply renders a reply of claude's into lines of at most w cells: markdown, no line blank;
+// with where its "! command"s went.
+func drawReply(text string, w int) ([]string, []drawBangHit) {
+	lines, hits := drawMarkdownBangs(text, w)
+	dense, at := make([]string, 0, len(lines)), make([]int, len(lines)) // at: where each line went
+	for i, l := range lines {
+		at[i] = len(dense)
+		if strings.TrimSpace(ansi.Strip(l)) != "" {
+			dense = append(dense, l)
+		}
+	}
+	for i := range hits {
+		hits[i].y = at[hits[i].y]
+	}
+	return dense, hits
+}
+
+// drawBangAt is the "! command" of claude's that entry e, drawn w cells wide, shows at cell x of
+// its line y; "" for none. A Bash call's line and a prompt have none.
+func drawBangAt(e ChatEntry, w, y, x int) string {
+	if e.Kind != AssistantEntry || e.Bash || strings.TrimSpace(e.Text) == "" {
+		return ""
+	}
+	_, hits := drawReply(e.Text, w-2)
+	for _, h := range hits {
+		if h.y == y && x-2 >= h.x0 && x-2 < h.x1 { // past the "› "
+			return h.text
+		}
+	}
+	return ""
 }
 
 // drawBang renders a ! command as typed after a "!", then what it printed under a "⎿", as Claude
@@ -644,7 +678,7 @@ func renderStatus(st Status, hints []string, width int) string {
 	// made has its note there instead, light blue, fading.
 	hintStyle := styleDim
 	if st.Noted > 0 {
-		hints, hintStyle = []string{drawNoted}, lipgloss.NewStyle().Foreground(theme.Mix(theme.Bg, copiedColor, st.Noted))
+		hints, hintStyle = []string{cmp.Or(st.Note, drawNoted)}, lipgloss.NewStyle().Foreground(theme.Mix(theme.Bg, copiedColor, st.Noted))
 	}
 	inner := width - 4
 	budget := ansi.StringWidth(dot + " " + strings.Join(steady, sep))

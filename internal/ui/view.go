@@ -138,16 +138,16 @@ func (m *Model) View() tea.View {
 	if tw, _ := drawChatWidths(w); chatH > 0 { // the text past the "›", short of the times
 		m.zones = append(m.zones, zone{y: ideH, w: w, h: chatH,
 			click: func(x, y int) tea.Cmd {
-				call := "" // a Bash line's: a click shows where it ran
+				call, bang := "", "" // a Bash call or a suggested command
 				var paste func()
 				if r := shown[y]; r.entry >= 0 {
 					e := entries[r.entry]
-					call = e.Call
+					call, bang = e.Call, drawBangAt(e, tw, r.line, x-2)
 					if p := m.chatLines.pasteAt(r.entry, r.line, x-2); p != "" { // a pasted text's: a click opens or closes it
 						paste = func() { m.togglePaste(r.entry, e, p) }
 					}
 				}
-				return m.clickChat(call, paste, o, w, ideH)
+				return m.clickChat(call, bang, paste, o, w, ideH)
 			},
 			text: func(int, int) image.Rectangle { return image.Rect(4, 0, 2+tw, chatH) }})
 	}
@@ -162,7 +162,10 @@ func (m *Model) View() tea.View {
 		parts = append(parts, chat)
 	}
 	parts = append(parts, tasks...)
-	m.Status.Noted = m.sel.noted(m.Now)
+	m.Status.Noted, m.Status.Note = m.sel.noted(m.Now), ""
+	if b := noteBright(m.noteAt, m.Now); b > 0 && !m.sel.released.After(m.noteAt) { // a copy made since says its own
+		m.Status.Noted, m.Status.Note = b, m.noteText
+	}
 	border := theme.Border
 	if bangInput(m.Input.Text) && !m.PanelFocus {
 		border = theme.Pink // the shell mode, as Claude Code marks it

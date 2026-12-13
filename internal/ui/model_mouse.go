@@ -187,16 +187,16 @@ func (m *Model) clickIDE(key string) tea.Cmd {
 	return nil
 }
 
-// clickChat acts on a press on a line of the chat, a Bash line of call ("" for another line), or on
-// a pasted text of a prompt, which paste opens or closes: its release, unless the press starts a
-// selection, does that, or shows where main ran the call in the IDE of o, w×h cells (none when h
-// is 0). The keys go back to the prompt.
-func (m *Model) clickChat(call string, paste func(), o ideview.Options, w, h int) tea.Cmd {
+// clickChat acts on release unless the press starts a selection: it opens a paste,
+// inserts a suggested command, or shows where a Bash call ran. The keys return to the prompt.
+func (m *Model) clickChat(call, bang string, paste func(), o ideview.Options, w, h int) tea.Cmd {
 	m.PanelFocus = false
 	m.onRelease = nil
 	switch {
 	case paste != nil:
 		m.onRelease = paste
+	case bang != "":
+		m.onRelease = func() { m.takeBang(bang) }
 	case call != "" && h > 0:
 		m.onRelease = func() { m.showCall(call, o, w, h) }
 	}
