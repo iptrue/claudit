@@ -6,7 +6,6 @@ import (
 	"image"
 	"image/color"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -47,7 +46,9 @@ func (m *Model) View() tea.View {
 	v.AltScreen = true
 	v.ReportFocus = true // for Away
 	v.MouseMode = tea.MouseModeCellMotion
-	v.WindowTitle, v.ProgressBar = drawTitle(m.Status, m.Popup != nil)
+	v.WindowTitle = drawTitle(m.Status, m.waitingKind() != "", m.unseen, m.sessionName(), m.project())
+	v.ProgramStatus = m.programStatus()
+	v.ProgressBar = terminalProgress(v.ProgramStatus.State)
 	w, h := m.Width, m.Height
 	m.zones, m.sel.text = nil, ""
 	if m.tooSmall() {
@@ -57,15 +58,26 @@ func (m *Model) View() tea.View {
 	}
 
 	entries := m.chatEntries()
+	tasks := m.drawTodo(w, max(1, h/4))
+	in, cx, cy := renderInputRows(&m.Input, w-4, "Ask claude…", m.PanelFocus, inputMaxRows(h))
+	extra := len(in) - 1 // the rows the prompt takes past its one
+	// Laid out as for a one-row prompt, so that the IDE stays as typing goes on: the conversation
+	// gives up the rows, the IDE only those the conversation has not.
 	ideH, chatH := drawLayout(h, drawChatCount(&m.chatLines, entries, w))
+	fromChat := min(extra, chatH)
+	ideH, chatH = ideH-(extra-fromChat), chatH-fromChat
 	if m.inspection != nil && h >= drawIDEH {
 		if m.inspection.height < 0 {
 			m.inspection.height = ideH
 		}
-		ideH = min(m.inspection.height, h-4)
-		chatH = h - ideH - 4
+		ideH = min(m.inspection.height, h-4-extra)
+		chatH = h - ideH - 4 - extra
 	}
-	m.ideHeight = ideH
+	m.ideHeight = ideH // before the task list takes its rows, which it does anew each frame
+	// The task list's rows come from the IDE, down to todoIDEKeep rows, so that the conversation
+	// keeps what it shows; it gives the rest, all of them on a screen too low for the IDE.
+	fromIDE := max(min(len(tasks), ideH-todoIDEKeep), len(tasks)-chatH, 0)
+	ideH, chatH = ideH-fromIDE, chatH-(len(tasks)-fromIDE)
 	st := m.ideState()
 	var top string
 	hints := drawHintsPrompt
@@ -134,7 +146,9 @@ func (m *Model) View() tea.View {
 			},
 			text: func(int, int) image.Rectangle { return image.Rect(4, 0, 2+tw, chatH) }})
 	}
-	in, cx := renderInput(&m.Input, w-4, "Ask claude…", m.PanelFocus)
+	if len(tasks) > 0 && len(m.Suggest) == 0 { // a click on the task rows opens or closes the list, as ctrl+t does; the completions cover them
+		m.zones = append(m.zones, m.todoZone(ideH+chatH, w, len(tasks)))
+	}
 	var parts []string
 	if ideH > 0 {
 		parts = append(parts, top)
@@ -142,18 +156,19 @@ func (m *Model) View() tea.View {
 	if chatH > 0 {
 		parts = append(parts, chat)
 	}
+	parts = append(parts, tasks...)
 	m.Status.Noted = m.sel.noted(m.Now)
 	border := theme.Border
 	if bangInput(m.Input.Text) && !m.PanelFocus {
 		border = theme.Pink // the shell mode, as Claude Code marks it
 	}
-	parts = append(parts, strings.Join(drawBox([]string{in}, w-4, border), "\n"), renderStatus(m.Status, hints, w))
+	parts = append(parts, strings.Join(drawBox(in, w-4, border), "\n"), renderStatus(m.Status, hints, w))
 	base := strings.Join(parts, "\n")
 
 	under := []*lipgloss.Layer{lipgloss.NewLayer(base)}
 	if len(m.Suggest) > 0 {
 		box := renderSuggest(m.Suggest, m.SuggestSel, strings.TrimPrefix(string(m.Input.Text), "/"), w-4)
-		y := max(0, ideH+chatH-lipgloss.Height(box))
+		y := max(0, ideH+chatH+len(tasks)-lipgloss.Height(box))
 		under = append(under, lipgloss.NewLayer(box).X(2).Y(y))
 		m.zones = append(m.zones, m.suggestZone(2, y, lipgloss.Width(box)))
 	}
@@ -175,7 +190,7 @@ func (m *Model) View() tea.View {
 		over = lipgloss.NewLayer(box).X((w - lipgloss.Width(box)) / 2).Y((h - lipgloss.Height(box)) / 2)
 		m.zones = nil // a click anywhere closes it
 	case !m.PanelFocus: // the keys go to the agents panel: no caret in the prompt
-		v.Cursor = tea.NewCursor(2+cx, ideH+chatH+1)
+		v.Cursor = tea.NewCursor(2+cx, ideH+chatH+len(tasks)+1+cy)
 	}
 	selecting := m.sel.drag && m.sel.out(m.Now) < 1 && m.Popup == nil && !m.ShowHelp
 	if len(under) == 1 && over == nil && !selecting {
@@ -260,32 +275,41 @@ func drawSelection(c *lipgloss.Canvas, s selection, lit color.Color, out float64
 	return strings.Join(rows, "\n")
 }
 
-// drawTitle is the terminal's title and tab progress for the status: what claude does and how
-// many agents work, a spinning bar while they do, a warning bar while a popup waits.
-func drawTitle(st Status, asking bool) (string, *tea.ProgressBar) {
-	title := "claudit"
-	var bar *tea.ProgressBar
+// drawTitle names the conversation and project, with a mark for work, a question, exit,
+// or a turn that finished while the user was away. Native terminal indicators are separate.
+func drawTitle(st Status, asking bool, unseen, name, project string) string {
+	var mark string
 	switch {
 	case asking:
-		title += " · waiting for you"
-		bar = tea.NewProgressBar(tea.ProgressBarWarning, 100)
-	case st.Busy:
-		title += " · " + drawOneLine(st.State)
-		bar = tea.NewProgressBar(tea.ProgressBarIndeterminate, 0)
-	}
-	if st.Agents > 0 {
-		title += " · " + strconv.Itoa(st.Agents) + " agents"
-		if bar == nil {
-			bar = tea.NewProgressBar(tea.ProgressBarIndeterminate, 0)
+		mark = "?"
+	case st.State == "exited":
+		mark = titleExited
+	case st.Busy || st.Agents > 0:
+		mark = titleBusy
+	case unseen != "":
+		mark = unseen
+		if st.Alert {
+			mark = titleFailed
 		}
 	}
-	return title, bar
+	title := cmp.Or(titleText(name, titleName), "claudit")
+	if p := titleText(project, titleProject); p != "" {
+		title += " · " + p
+	}
+	if mark != "" {
+		title = mark + " " + title
+	}
+	return title
 }
 
 // drawNotice posts text as a desktop notification (OSC 9: iTerm2, WezTerm, Ghostty), without a bell.
 func drawNotice(text string) string {
 	return "\x1b]9;" + ansi.Truncate(strings.ReplaceAll(drawUnescaped(text), "\n", " "), 160, "…") + "\x07"
 }
+
+// inputMaxRows is how many rows the prompt grows to on a screen h rows high: a quarter of it,
+// ten at most, as long as the conversation keeps room.
+func inputMaxRows(h int) int { return min(10, max(1, h/4)) }
 
 // drawLayout splits the height: the IDE on top, then the chat, as tall as its chat lines up to
 // drawChatShare of the screen, the input box (3 lines) and the status line. Below drawIDEH rows

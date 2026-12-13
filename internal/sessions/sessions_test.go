@@ -66,6 +66,11 @@ func TestList(t *testing.T) {
 		`{"type":"ai-title","aiTitle":"Made up first","sessionId":"ai"}`,
 		`{"type":"ai-title","aiTitle":"Made up later","sessionId":"ai"}`,
 		`{"type":"last-prompt","lastPrompt":"p","sessionId":"ai"}`)
+	// claude -p's /rename appends its record after what the conversation said.
+	sessionsWrite(t, dir, "renamed", t0.Add(30*time.Minute),
+		`{"type":"ai-title","aiTitle":"Made up","sessionId":"renamed"}`,
+		`{"type":"last-prompt","lastPrompt":"p","sessionId":"renamed"}`,
+		`{"type":"custom-title","customTitle":"DEV-1 tail cut","sessionId":"renamed"}`)
 	sessionsWrite(t, dir, "empty", t0.Add(3*time.Hour), `{"type":"queue-operation","operation":"enqueue"}`)
 	if err := os.Mkdir(filepath.Join(dir, "sub.jsonl"), 0o755); err != nil { // subagent dirs and the like
 		t.Fatal(err)
@@ -83,7 +88,8 @@ func TestList(t *testing.T) {
 	}
 	want := []Info{
 		{ID: "ai", Title: "Made up later", Modified: t0.Add(2 * time.Hour)},
-		{ID: "named", Title: "My name", Modified: t0.Add(time.Hour)},
+		{ID: "named", Title: "My name", Name: "My name", Modified: t0.Add(time.Hour)},
+		{ID: "renamed", Title: "DEV-1 tail cut", Name: "DEV-1 tail cut", Modified: t0.Add(30 * time.Minute)},
 		{ID: "old", Title: "second prompt", Modified: t0},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -146,5 +152,35 @@ func TestHistory(t *testing.T) {
 
 	if _, err := History(dir, "missing"); err == nil {
 		t.Error("History of a missing conversation succeeded")
+	}
+}
+
+func TestCalls(t *testing.T) {
+	dir := t.TempDir()
+	sessionsWrite(t, dir, "s", time.Now(),
+		`{"type":"user","message":{"role":"user","content":"plan it"}}`,
+		`{"type":"assistant","message":{"model":"m","content":[{"type":"tool_use","id":"c1","name":"TaskCreate","input":{"subject":"Read"}},{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"ls"}}]}}`,
+		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"b1","content":"a.go"},{"type":"tool_result","tool_use_id":"c1","content":"Task #1 created successfully: Read"}]}}`,
+		`{"type":"assistant","message":{"model":"m","content":[{"type":"tool_use","id":"u1","name":"TaskUpdate","input":{"taskId":"1","status":"completed"}}]}}`,
+		`{"type":"assistant","isSidechain":true,"message":{"model":"m","content":[{"type":"tool_use","id":"x1","name":"TaskCreate","input":{"subject":"its"}}]}}`,
+		`{"type":"user","isSidechain":true,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"x1","content":"Task #2 created successfully: its"}]}}`,
+		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"u1","content":[{"type":"text","text":"Updated task #1 status"}],"is_error":true}]}}`,
+		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"gone","content":"no call"}]}}`,
+		`{"type":"assistant","message":{"model":"m","content":[{"type":"tool_use","id":"w1","name":"TodoWrite","input":{"todos":[]}}]}}`,
+		`not json`)
+	got, err := Calls(dir, "s", "TaskCreate", "TaskUpdate", "TodoWrite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Call{
+		{Name: "TaskCreate", Input: map[string]any{"subject": "Read"}, Output: "Task #1 created successfully: Read"},
+		{Name: "TaskCreate", Input: map[string]any{"subject": "its"}, Output: "Task #2 created successfully: its"},
+		{Name: "TaskUpdate", Input: map[string]any{"taskId": "1", "status": "completed"}, Output: "Updated task #1 status", Error: true},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Calls =\n%+v\nwant\n%+v", got, want)
+	}
+	if _, err := Calls(dir, "missing", "TaskCreate"); err == nil {
+		t.Error("Calls of a missing conversation succeeded")
 	}
 }
