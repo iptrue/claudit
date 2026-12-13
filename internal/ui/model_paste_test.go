@@ -11,11 +11,13 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/pixelbender/claudit/internal/protocol"
 )
@@ -58,8 +60,8 @@ func TestPasteLongTextStandsAsPlaceholder(t *testing.T) {
 	if len(*sent) != 1 || modelUserText((*sent)[0]) != "See "+long+strings.Repeat("x", pasteChars+1) {
 		t.Fatalf("sent %#v", *sent)
 	}
-	if got := m.Chat[len(m.Chat)-1].Text; got != "See "+long+strings.Repeat("x", pasteChars+1) {
-		t.Errorf("chat %q, want the pasted texts", got)
+	if got := m.Chat[len(m.Chat)-1].Text; got != "See [Pasted text #1 +3 lines][Pasted text #2]" {
+		t.Errorf("chat %q, want the placeholders", got)
 	}
 }
 
@@ -78,19 +80,6 @@ func TestPasteQueuedAndRecalledKeepTheirText(t *testing.T) {
 	modelEvents(m, protocol.Result{})
 	if len(*sent) != 2 || modelUserText((*sent)[1]) != "1\n2\n3\n4" {
 		t.Fatalf("sent %#v", *sent)
-	}
-	for _, e := range m.Chat {
-		if e.Kind == UserEntry && e.Text != "1\n2\n3\n4" {
-			t.Errorf("chat %q, want the pasted text", e.Text)
-		}
-	}
-	// Queued behind a turn, a prompt shows its text too; a picture keeps its placeholder.
-	m.Status.Busy = true
-	picture := m.attach(attachment{image: &protocol.Image{Media: "image/png", Data: []byte{0}}})
-	m.pending = []string{m.attach(attachment{text: "5\n6"}) + " " + picture}
-	entries := m.chatEntries()
-	if e := entries[len(entries)-1]; !e.Queued || e.Text != "5\n6 "+picture {
-		t.Errorf("queued %#v", e)
 	}
 }
 
@@ -324,9 +313,10 @@ func TestPastedTexts(t *testing.T) {
 	}
 }
 
-// A goal carries the pasted text too: until the CLI confirms it, the goal is shown as claude is
-// told it.
+// A goal is shown as it was typed, its pasted text folded in its placeholder, as before the
+// pasted texts of prompts could be folded; claude is told the text.
 func TestPasteInGoal(t *testing.T) {
+	const p = "[Pasted text #1 +3 lines]"
 	for _, busy := range []bool{false, true} {
 		m, sent := modelNew(t, false)
 		m.addCommands([]protocol.Command{{Name: "goal"}})
@@ -334,20 +324,310 @@ func TestPasteInGoal(t *testing.T) {
 		modelPress(m, inputTyped("/goal ")...)
 		modelPasteRun(m, "fix\nthe\ntests\nnow")
 		modelPress(m, inputKey("enter"))
-		var shown string
-		for _, e := range m.chatEntries() {
-			if e.Kind == CommandEntry {
-				shown = e.Text
+		goal := func() string {
+			for _, e := range m.chatEntries() {
+				if e.Kind == CommandEntry {
+					return e.Text
+				}
 			}
+			return ""
 		}
-		if want := "Goal set: " + tidy("fix\nthe\ntests\nnow"); shown != want {
-			t.Errorf("busy=%v: goal %q, want %q", busy, shown, want)
+		if want := "Goal set: " + p; goal() != want {
+			t.Errorf("busy=%v: goal %q, want %q", busy, goal(), want)
 		}
 		if busy {
 			modelEvents(m, protocol.Result{})
+			if want := "Goal set: " + p; goal() != want {
+				t.Errorf("busy=%v, sent: goal %q, want %q", busy, goal(), want)
+			}
 		}
 		if len(*sent) != 1 || modelUserText((*sent)[0]) != "/goal fix\nthe\ntests\nnow" {
 			t.Errorf("busy=%v: sent %#v", busy, *sent)
 		}
+	}
+}
+
+// modelPasteScreen is what m draws, without colours.
+func modelPasteScreen(m *Model) string { return ansi.Strip(m.View().Content) }
+
+// modelPasteUnderlined reports whether text is drawn underlined in screen v.
+func modelPasteUnderlined(v, text string) bool {
+	var under strings.Builder
+	for _, m := range regexp.MustCompile("\x1b\\[([0-9;]*)m([^\x1b]*)").FindAllStringSubmatch(v, -1) {
+		switch {
+		case m[2] == "": // a reset between two runs
+		case slices.Contains(strings.Split(m[1], ";"), "4"):
+			under.WriteString(m[2])
+		default:
+			under.WriteString("\x00")
+		}
+	}
+	return strings.Contains(under.String(), text)
+}
+
+// modelPasteNew is a live model on a screen too low for the IDE: the chat has it all.
+func modelPasteNew(t *testing.T) *Model {
+	t.Helper()
+	m, _ := modelNew(t, false)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: drawIDEH - 1})
+	return m
+}
+
+// A prompt sent keeps a long paste folded in the chat: its placeholder, underlined to click. A
+// click opens it to the text in its place, and stays open as the chat is drawn anew, resized and
+// scrolled; a click on the text folds it again. A picture keeps its placeholder, which no click
+// opens, and a short paste, no placeholder, is text like the rest.
+func TestPasteFoldedInChat(t *testing.T) {
+	m := modelPasteNew(t)
+	modelPress(m, inputTyped("See ")...)
+	modelPasteRun(m, "alpha\nbeta\ngamma\ndelta")
+	modelPasteRun(m, " short ")
+	picture := m.attach(attachment{image: &protocol.Image{Media: "image/png", Data: []byte{0}}})
+	m.Input.insert(picture)
+	modelPress(m, inputKey("enter"))
+	const p = "[Pasted text #1 +3 lines]"
+	e := m.Chat[len(m.Chat)-1]
+	if e.Text != "See "+p+" short "+picture || e.open != "" {
+		t.Fatalf("chat %#v", e)
+	}
+	v := m.View().Content
+	if s := modelPasteScreen(m); !strings.Contains(s, "See "+p+" short [Image #2]") || strings.Contains(s, "beta") {
+		t.Errorf("folded:\n%s", s)
+	}
+	if a, b := modelPasteUnderlined(v, p), modelPasteUnderlined(v, picture); !a || b {
+		t.Errorf("the placeholder underlined %v, the picture's %v", a, b)
+	}
+
+	modelMouseClick(t, m, picture)
+	if s := modelPasteScreen(m); m.Chat[len(m.Chat)-1].open != "" || !strings.Contains(s, picture) {
+		t.Errorf("a click on the picture: open %q\n%s", m.Chat[len(m.Chat)-1].open, s)
+	}
+
+	click := func(x, y int) {
+		m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+		m.Update(tea.MouseReleaseMsg{X: x, Y: y, Button: tea.MouseLeft})
+	}
+	x, y := modelMouseAt(t, m, p)
+	click(x-1, y) // the space before it
+	if m.Chat[len(m.Chat)-1].open != "" {
+		t.Errorf("a click before the placeholder opened it")
+	}
+	click(x+len(p)-1, y) // its "]"
+	open := func(when string) {
+		t.Helper()
+		s := modelPasteScreen(m)
+		if strings.Contains(s, p) || !strings.Contains(s, "See alpha") || !strings.Contains(s, "gamma") || !strings.Contains(s, "delta short [Image #2]") {
+			t.Errorf("%s: want the text in place of the placeholder:\n%s", when, s)
+		}
+	}
+	open("opened")
+	if e := m.Chat[len(m.Chat)-1]; e.open != p || e.Text != "See "+p+" short "+picture {
+		t.Errorf("opened: chat %#v", e)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: drawIDEH - 1})
+	open("resized")
+	m.Chat = append(m.Chat, ChatEntry{Kind: AssistantEntry, Text: strings.Repeat("more\n\n", 40)})
+	modelMouseWheel(m, true)
+	modelMouseWheel(m, true)
+	modelMouseWheel(m, true)
+	modelMouseWheel(m, true)
+	m.View()
+	m.ChatScroll = m.chatMax // the top of the chat
+	open("scrolled")
+
+	modelMouseClick(t, m, "gamma") // not its first row: it stays open
+	if got := m.Chat[len(m.Chat)-2].open; got != p || !strings.Contains(modelPasteScreen(m), "gamma") {
+		t.Errorf("a click on the text's third row: open %q", got)
+	}
+	modelMouseClick(t, m, "alpha")
+	if s := modelPasteScreen(m); m.Chat[len(m.Chat)-2].open != "" || !strings.Contains(s, "See "+p) || strings.Contains(s, "gamma") {
+		t.Errorf("a click on the text's first row: open %q\n%s", m.Chat[len(m.Chat)-2].open, s)
+	}
+}
+
+// Each prompt opens on its own: the same paste sent again from the history stays folded there.
+func TestPasteOpensInItsPromptAlone(t *testing.T) {
+	m := modelPasteNew(t)
+	modelPasteRun(m, "one\ntwo\nthree\nfour")
+	modelPress(m, inputKey("enter"))
+	m.Status.Busy = false
+	modelPress(m, inputKey("up"), inputKey("enter"))
+	if len(m.Chat) != 2 || m.Chat[0].Text != m.Chat[1].Text {
+		t.Fatalf("chat %#v", m.Chat)
+	}
+	modelMouseClick(t, m, "[Pasted text #1 +3 lines]")
+	if m.Chat[0].open != "[Pasted text #1 +3 lines]" || m.Chat[1].open != "" {
+		t.Errorf("open %q %q, want the one clicked", m.Chat[0].open, m.Chat[1].open)
+	}
+	if s := modelPasteScreen(m); !strings.Contains(s, "[Pasted text #1 +3 lines]") || !strings.Contains(s, "four") {
+		t.Errorf("one folded, one open:\n%s", s)
+	}
+}
+
+// A drag over a pasted text selects what is drawn, the placeholder or the text, and opens or
+// folds nothing.
+func TestPasteDragSelectsWhatIsShown(t *testing.T) {
+	m := modelPasteNew(t)
+	modelPress(m, inputTyped("See ")...)
+	modelPasteRun(m, "alpha\nbeta\ngamma\ndelta")
+	modelPress(m, inputKey("enter"))
+	const p = "[Pasted text #1 +3 lines]"
+	x, y := modelMouseAt(t, m, p)
+	m.Update(tea.MouseClickMsg{X: x + 1, Y: y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: x + len(p) - 2, Y: y, Button: tea.MouseLeft})
+	m.View()
+	if m.Update(tea.MouseReleaseMsg{X: x + len(p) - 2, Y: y, Button: tea.MouseLeft}); m.sel.text != "Pasted text #1 +3 lines" || m.Chat[0].open != "" {
+		t.Errorf("drag over the placeholder: copied %q, open %q", m.sel.text, m.Chat[0].open)
+	}
+	m.sel = selection{}
+	modelMouseClick(t, m, p)
+	x, y = modelMouseAt(t, m, "beta")
+	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: x + 2, Y: y + 1, Button: tea.MouseLeft})
+	m.View()
+	if m.Update(tea.MouseReleaseMsg{X: x + 2, Y: y + 1, Button: tea.MouseLeft}); m.sel.text != "beta\ngam" || m.Chat[0].open != p {
+		t.Errorf("drag over the text: copied %q, open %q", m.sel.text, m.Chat[0].open)
+	}
+}
+
+// A prompt queued behind a turn keeps its paste folded too; opened there, it stays open as it
+// joins the chat, and the export has the text as sent.
+func TestPasteFoldedWhileQueued(t *testing.T) {
+	m := modelPasteNew(t)
+	m.Status.Busy, m.Status.State = true, "thinking"
+	modelPasteRun(m, "1\n2\n3\n4")
+	modelPress(m, inputKey("enter"))
+	const p = "[Pasted text #1 +3 lines]"
+	if s := modelPasteScreen(m); len(m.pending) != 1 || !strings.Contains(s, p) || strings.Contains(s, "› 1") {
+		t.Fatalf("queued:\n%s", s)
+	}
+	modelMouseClick(t, m, p)
+	if s := modelPasteScreen(m); strings.Contains(s, p) || !strings.Contains(s, "› 1") {
+		t.Errorf("queued, opened:\n%s", s)
+	}
+	modelEvents(m, protocol.Result{})
+	if e := m.Chat[len(m.Chat)-1]; len(m.pending) != 0 || e.open != p || e.Text != p || len(m.queuedOpen) != 0 {
+		t.Errorf("sent: pending %v, chat %#v, queued open %v", m.pending, e, m.queuedOpen)
+	}
+	if got := drawExport(m.Chat, "p", "now"); !strings.Contains(got, "›** 1\n2\n3\n4") {
+		t.Errorf("export %q", got)
+	}
+}
+
+// A placeholder wrapped over lines takes a click on each of them, an opened text over many one on
+// its first only; the blank lines of the text are not drawn.
+func TestPasteFoldWraps(t *testing.T) {
+	const p = "[Pasted text #1 +3 lines]"
+	e := ChatEntry{Kind: UserEntry, Text: "ab " + p + " cd [Pasted text #9]", pastes: &pasteSet{texts: map[string]string{p: "x\n\ny\nzz"}}}
+	cut := func(lines []string, hits []pasteHit) string {
+		var got []string
+		for _, h := range hits {
+			if h.p != p {
+				t.Errorf("hit %#v", h)
+			}
+			got = append(got, ansi.Cut(ansi.Strip(lines[h.line]), h.x0, h.x1))
+		}
+		return strings.Join(got, "|")
+	}
+	lines, hits := drawEntryHits(e, 14)
+	if got := cut(lines, hits); len(hits) < 2 || strings.ReplaceAll(got, "|", " ") != p {
+		t.Errorf("folded: %q in\n%s", got, strings.Join(lines, "\n"))
+	}
+	e.open = p
+	lines, hits = drawEntryHits(e, 14)
+	if got := cut(lines, hits); got != "x" || len(lines) != 5 || ansi.Strip(lines[0]) != "› ab x" || ansi.Strip(lines[2]) != "  zz cd" {
+		t.Errorf("open: %q in\n%s", got, strings.Join(lines, "\n"))
+	}
+}
+
+// Two queued prompts of the same placeholder open and fold each on its own, and go to the chat
+// as they were left.
+func TestPasteQueuedPromptsApart(t *testing.T) {
+	const p = "[Pasted text #1 +3 lines]"
+	m := modelPasteNew(t)
+	m.Status.Busy, m.Status.State = true, "thinking"
+	modelPasteRun(m, "1\n2\n3\n4")
+	modelPress(m, inputKey("enter"))
+	m.pending = append(m.pending, m.pending[0])
+	row := func(text string, last bool) (x, y int) { // of text on the screen, the first or the last
+		t.Helper()
+		x, y = -1, -1
+		for r, l := range strings.Split(modelPasteScreen(m), "\n") {
+			if i := strings.Index(l, text); i >= 0 && (last || y < 0) {
+				x, y = i, r
+			}
+		}
+		if y < 0 {
+			t.Fatalf("no %q on the screen:\n%s", text, modelPasteScreen(m))
+		}
+		return x, y
+	}
+	opened := func() []string {
+		var open []string
+		for _, e := range m.chatEntries() {
+			if e.Queued {
+				open = append(open, e.open)
+			}
+		}
+		return open
+	}
+	click := func(text string, last bool, dx int) {
+		x, y := row(text, last)
+		x += dx
+		m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+		m.Update(tea.MouseReleaseMsg{X: x, Y: y, Button: tea.MouseLeft})
+	}
+	click(p, true, 0)
+	if got := opened(); !slices.Equal(got, []string{"", p}) {
+		t.Fatalf("the second opened: %q", got)
+	}
+	click(p, false, 0)
+	if got := opened(); !slices.Equal(got, []string{p, p}) {
+		t.Fatalf("both opened: %q", got)
+	}
+	click("› 1", false, 2) // the first row of the first text
+	if got := opened(); !slices.Equal(got, []string{"", p}) {
+		t.Fatalf("the first folded: %q", got)
+	}
+	modelEvents(m, protocol.Result{})
+	if n := len(m.Chat); n < 2 || m.Chat[n-2].open != "" || m.Chat[n-1].open != p || len(m.queuedOpen) != 0 {
+		t.Errorf("sent: chat %#v, queued open %q", m.Chat, m.queuedOpen)
+	}
+}
+
+// The tokens of a turn arriving between the press on a placeholder and the release do not lose the
+// click.
+func TestPasteClickSurvivesTokens(t *testing.T) {
+	const p = "[Pasted text #1 +3 lines]"
+	m := modelPasteNew(t)
+	modelPasteRun(m, "one\ntwo\nthree\nfour")
+	modelPress(m, inputKey("enter"))
+	x, y := modelMouseAt(t, m, p)
+	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	m.Chat[0].Tokens = protocol.Usage{Input: 5, Output: 7}
+	m.Update(tea.MouseReleaseMsg{X: x, Y: y, Button: tea.MouseLeft})
+	if m.Chat[0].open != p {
+		t.Errorf("open %q, want the placeholder opened", m.Chat[0].open)
+	}
+}
+
+// A queued prompt that leaves the queue before another takes nothing of that one's open text.
+func TestPasteQueuedOpenFollowsQueue(t *testing.T) {
+	m := modelPasteNew(t)
+	m.Status.Busy, m.Status.State = true, "thinking"
+	modelPasteRun(m, "a\nb\nc\nd")
+	modelPress(m, inputKey("enter"))
+	modelPasteRun(m, "e\nf\ng\nh")
+	modelPress(m, inputKey("enter"))
+	const p2 = "[Pasted text #2 +3 lines]"
+	modelMouseClick(t, m, p2)
+	m.walkQueue(-1)
+	m.walkQueue(-1) // the first is in the prompt
+	m.Input = Input{}
+	if !m.keepQueued() || len(m.pending) != 1 {
+		t.Fatalf("the first did not leave the queue: %q", m.pending)
+	}
+	if e := m.chatEntries(); e[len(e)-1].open != p2 || !strings.Contains(modelPasteScreen(m), "› e") {
+		t.Errorf("the second is folded: %#v", e[len(e)-1])
 	}
 }

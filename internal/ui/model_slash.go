@@ -268,7 +268,7 @@ func goalCondition(text string) string {
 }
 
 func (m *Model) echoGoal(text string) {
-	if goal := goalCondition(m.pastedTexts(text)); goal != "" {
+	if goal := goalCondition(text); goal != "" {
 		m.Chat = append(m.Chat, ChatEntry{Kind: CommandEntry, Text: "Goal set: " + goal, At: m.clock(), GoalEcho: true})
 	}
 }

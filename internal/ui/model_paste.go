@@ -7,6 +7,7 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -19,8 +20,9 @@ import (
 )
 
 // A long paste and a picture stay out of the prompt, as in Claude Code: a placeholder stands for
-// each, and message puts the texts back when the prompt goes to claude. Sent, the prompt shows
-// in the chat with the texts, as Claude Code shows it; a picture keeps its placeholder.
+// each, and message puts the texts back when the prompt goes to claude. Sent, the prompt keeps
+// them in the chat too, a pasted text's placeholder to click: it opens to the text in place, and
+// a click on the first row of the text closes it again. A picture keeps its placeholder.
 const (
 	pasteChars = 800 // a paste longer than this many characters…
 	pasteLines = 2   // …or with more line breaks becomes [Pasted text #n +m lines]
@@ -97,6 +99,95 @@ func (m *Model) pastedTexts(text string) string {
 		}
 		return p
 	})
+}
+
+// pasteSet is what the placeholders of pasted texts in a prompt sent stand for, by placeholder;
+// never changed once made, so that a chat entry pointing at it draws the same.
+type pasteSet struct {
+	texts map[string]string
+}
+
+// pastesOf is the pasted texts of prompt's placeholders, nil for none: a picture's placeholder, one
+// claudit does not know and one standing for itself are no pasted text. A prompt of the same text
+// gets the same set, so a queued prompt drawn anew each frame keeps its drawing.
+func (m *Model) pastesOf(prompt string) *pasteSet {
+	if set := m.pasteSets[prompt]; set != nil {
+		return set
+	}
+	var set *pasteSet
+	for _, p := range placeholderRe.FindAllString(prompt, -1) {
+		if a, ok := m.attached[p]; ok && a.image == nil && !a.lost {
+			if set == nil {
+				set = &pasteSet{texts: map[string]string{}}
+			}
+			set.texts[p] = a.text
+		}
+	}
+	if set != nil {
+		if m.pasteSets == nil {
+			m.pasteSets = map[string]*pasteSet{}
+		}
+		m.pasteSets[prompt] = set
+	}
+	return set
+}
+
+// pastedPrompt is chat entry e's prompt with its pasted texts in place of their placeholders.
+func pastedPrompt(e ChatEntry) string {
+	if e.pastes == nil {
+		return e.Text
+	}
+	return placeholderRe.ReplaceAllStringFunc(e.Text, func(p string) string {
+		if text, ok := e.pastes.texts[p]; ok {
+			return text
+		}
+		return p
+	})
+}
+
+// togglePaste opens pasted text p of prompt e in the chat, as drawn last at index i of the
+// entries, or closes it: one in the chat keeps that in itself, one queued has it kept by its place
+// in the queue until it goes to claude.
+func (m *Model) togglePaste(i int, e ChatEntry, p string) {
+	toggle := func(open string) string {
+		if strings.Contains(open, p) {
+			return strings.Replace(open, p, "", 1)
+		}
+		return open + p
+	}
+	if e.Queued {
+		if q := e.queue; q < len(m.pending) && m.pending[q] == e.Text { // else the queue changed since the frame drew it
+			if len(m.queuedOpen) <= q {
+				m.queuedOpen = append(m.queuedOpen, make([]string, q+1-len(m.queuedOpen))...)
+			}
+			m.queuedOpen[q] = toggle(m.queuedOpen[q])
+		}
+		return
+	}
+	same := func(c ChatEntry) bool { // the one drawn, whatever has come to it since: what is open, the tokens of its turn
+		return c.Kind == e.Kind && c.Text == e.Text && c.At.Equal(e.At) && c.pastes == e.pastes
+	}
+	if i >= len(m.Chat) || !same(m.Chat[i]) { // the chat changed since the frame drew it
+		i = slices.IndexFunc(m.Chat, same)
+	}
+	if i >= 0 {
+		m.Chat[i].open = toggle(m.Chat[i].open)
+	}
+}
+
+// queuedOpened is the placeholders of the pasted texts of the prompt queued at index q opened in
+// the chat.
+func (m *Model) queuedOpened(q int) string {
+	if q >= len(m.queuedOpen) {
+		return ""
+	}
+	var open string
+	for _, p := range placeholderRe.FindAllString(m.pending[q], -1) {
+		if strings.Contains(m.queuedOpen[q], p) && !strings.Contains(open, p) {
+			open += p
+		}
+	}
+	return open
 }
 
 // pasted puts pictures read for the prompt at its cursor.

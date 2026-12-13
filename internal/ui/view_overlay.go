@@ -114,6 +114,7 @@ var drawHelpRows = [][2]string{
 	{"pgup pgdn", "scroll the conversation (or the wheel)"},
 	{"drag", "select text in the conversation or a pane; letting go copies it"},
 	{"click", "what a Bash call does, in the conversation: where it ran, in the terminal"},
+	{"click", "a sent [Pasted text]: show the text in its place; click its first row to fold it"},
 	{"", "Questions and permissions"},
 	{"y  n", "allow, deny (esc denies too); ↑/↓ pgup/pgdn scroll; or click"},
 	{"", "Camera"},

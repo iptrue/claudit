@@ -143,7 +143,7 @@ func drawExport(chat []ChatEntry, project, when string) string {
 		}
 		switch e.Kind {
 		case UserEntry:
-			fmt.Fprintf(&b, "**%s›** %s\n\n", at, strings.TrimSpace(e.Text))
+			fmt.Fprintf(&b, "**%s›** %s\n\n", at, strings.TrimSpace(pastedPrompt(e))) // the pasted texts as sent
 		case AssistantEntry:
 			if t := strings.TrimSpace(e.Text); t != "" {
 				b.WriteString(t + "\n\n")
