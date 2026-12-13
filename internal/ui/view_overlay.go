@@ -109,6 +109,7 @@ var drawHelpRows = [][2]string{
 	{"!", "a shell command, run in the project; claude gets it and its output and goes on"},
 	{"click a !", "a ! command in claude's reply goes into the prompt, to edit or send"},
 	{"/", "slash commands: ↑/↓ pick, tab complete, enter run; a typo is held back, enter again sends it"},
+	{"/rename", "name the conversation: the window's title and /resume show the name"},
 	{"esc", "show every agent again, else stop a ! command, else interrupt claude, else clear the prompt, else quit (twice; confirms unfinished tasks)"},
 	{"shift+tab", "permission mode: manual → accept edits → plan → auto; over a request, also answers what the new mode allows"},
 	{"pgup pgdn", "scroll the conversation (or the wheel)"},
@@ -123,6 +124,7 @@ var drawHelpRows = [][2]string{
 	{"alt+z", "word wrap in the editor on/off"},
 	{"", "Views"},
 	{"F1  /help", "this reference"},
+	{"ctrl+t", "the task list: every task, or the one line above the prompt; a click on it too"},
 	{"ctrl+c", "clear the prompt, interrupt, or quit (twice)"},
 }
 
