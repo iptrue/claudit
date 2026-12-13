@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -47,10 +48,17 @@ type Model struct {
 	ShowHelp   bool          // F1: the key reference over everything
 	Wrap       bool          // the editor wraps long lines (alt+z)
 
-	Suggest    []protocol.Command // slash commands completing the prompt, shown above it
-	SuggestSel int                // highlighted one
-	Away       bool               // the terminal lost the focus: what needs the user is announced
-	StartModel string             // the model claude starts with as args or settings name it ("opus"), shown until a turn tells
+	Suggest      []protocol.Command // slash commands completing the prompt, shown above it
+	SuggestSel   int                // highlighted one
+	Away         bool               // the terminal lost the focus: what needs the user is announced
+	unseen       string             // a turn ended while Away: its mark (titleDone, titleFailed) in the title until the user comes back
+	iterm        bool               // iTerm supports session status and expiring progress indicators
+	terminalLast string
+	terminalAt   time.Time
+	named        string // the name the conversation was given, by /rename or before it was resumed
+	naming       string // the name a /rename on its way asks for, shown until claude says which it took
+	renameTurn   bool   // the turn runs /rename: claude's reply tells the name it took
+	StartModel   string // the model claude starts with as args or settings name it ("opus"), shown until a turn tells
 
 	chatMax    int               // largest useful ChatScroll, written by View
 	chatLines  chatCache         // drawn chat entries, kept by View
@@ -60,7 +68,7 @@ type Model struct {
 	termCache  ideview.TermCache // wrapped row counts for the visible terminals
 	burst      wheelBurst        // the wheel events Filter held back since the last frame of a scroll
 	inspection *inspection       // the IDE the user is reading during the interaction cooldown
-	ideHeight  int               // IDE height in the last frame; -1 before the first frame
+	ideHeight  int               // IDE height in the last frame before the task list took its rows; -1 before the first frame
 	mouseDown  bool              // a held button protects the view until five seconds after release
 	send       func(protocol.Outbound)
 	queue      []Popup          // requests waiting behind the open popup
@@ -120,6 +128,8 @@ type Model struct {
 	bangRun  *bangRun // the ! command running; nil for none
 	bangs    int      // ! commands run, for their ids
 	bangSaid []string // the ! commands run since the last prompt, as claude is to see them with the next
+
+	todo todo // main's task list, shown above the prompt
 
 	paths   *pathCheck                // finds the paths the chat names
 	pathRun func(args []string) error // runs the opener of a path clicked in the chat
@@ -235,6 +245,7 @@ func New(send func(protocol.Outbound), cwd string, replay bool) *Model {
 		Now:    time.Now(),
 		send:   send,
 		clock:  time.Now,
+		iterm:  os.Getenv("TERM_PROGRAM") == "iTerm.app" || os.Getenv("LC_TERMINAL") == "iTerm2",
 		crew:   newCrew(),
 
 		known:     map[string]bool{},
@@ -251,7 +262,7 @@ func New(send func(protocol.Outbound), cwd string, replay bool) *Model {
 }
 
 func (m *Model) Init() tea.Cmd {
-	return m.nextTick()
+	return tea.Batch(m.nextTick(), m.reportTerminal())
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -337,6 +348,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.Away = true
 		m.mouseDown = false
 	}
+	if !m.Away || m.Status.Busy { // the user saw it, or claude works again
+		m.unseen = ""
+	}
 	m.sync()
 	cmd = tea.Batch(cmd, m.paths.ask()) // the paths the last frame asked for
 	if m.notice != "" {
@@ -345,7 +359,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.notice = ""
 	}
-	return m, cmd
+	return m, tea.Batch(cmd, m.reportTerminal())
 }
 
 type tickMsg time.Time
@@ -382,6 +396,7 @@ func (m *Model) handleEvent(ev protocol.Event) {
 	switch ev := ev.(type) {
 	case protocol.Init:
 		if m.session != "" && m.session != ev.SessionID {
+			m.named, m.naming = "", "" // the name was the other conversation's
 			m.Status.Tasks, m.wakeup = 0, time.Time{}
 			m.tasks = nil
 			m.inspection = nil
@@ -448,6 +463,14 @@ func (m *Model) handleEvent(ev protocol.Event) {
 		case state == "compacting": // the call that goes on with the turn is on its way
 			m.working("thinking")
 		}
+	case protocol.Compacted:
+		// No call of main tells the context until the next turn: the summary is what it holds now.
+		if ev.After > 0 {
+			m.context.Tokens = ev.After
+			m.context.Model = cmp.Or(m.context.Model, m.Status.Model) // a /compact before any call
+		}
+		// After what was said before it, as a fallback: the text before the compaction is done.
+		m.Chat = append(m.Chat, ChatEntry{Kind: CommandEntry, At: now, Text: compactedText(ev)})
 	case protocol.ModelFallback:
 		m.Status.Model = ev.To // until the next turn's Init names the model again
 		m.Sim.FindAgent("main").Model = ev.To
@@ -471,7 +494,8 @@ func (m *Model) handleEvent(ev protocol.Event) {
 		}
 	case protocol.Reset:
 		m.Chat, m.chatLines, m.ChatScroll, m.btwSaid = nil, chatCache{}, 0, nil
-		m.context = protocol.Context{}
+		m.context, m.todo = protocol.Context{}, todo{}
+		m.named, m.naming = "", ""
 		m.local("Conversation cleared")
 	case protocol.Thinking:
 		m.working("thinking")
@@ -491,6 +515,9 @@ func (m *Model) handleEvent(ev protocol.Event) {
 		if m.confirmGoal(ev.Text) {
 			break
 		}
+		if m.renameTurn {
+			m.renamed(ev.Text)
+		}
 		m.Chat = append(m.Chat, ChatEntry{Kind: CommandEntry, Text: ev.Text, At: now})
 	case protocol.ToolUse:
 		m.toolUse(ev, now)
@@ -501,6 +528,7 @@ func (m *Model) handleEvent(ev protocol.Event) {
 			m.Chat = append(m.Chat, ChatEntry{Kind: AssistantEntry, Text: d, At: now, Bash: true, Call: ev.ID}) // what it does, in claude's words
 		}
 	case protocol.ToolResult:
+		m.todoResult(ev)
 		m.toolResult(ev, now)
 	case protocol.TaskStarted:
 		m.taskStarted(ev, now)
@@ -566,7 +594,16 @@ func (m *Model) handleEvent(ev protocol.Event) {
 		case m.Status.Busy:
 			m.notice = "claude is done"
 		}
+		if m.Away && m.Status.Busy && !interrupted {
+			m.unseen = titleDone
+			if ev.IsError && !interrupted {
+				m.unseen = titleFailed
+			}
+		}
 		m.Status.State, m.Status.Busy = "idle", false
+		if m.renameTurn { // the name claude took came with its reply, if it took one
+			m.renameTurn, m.naming = false, ""
+		}
 		if m.effortTurn { // "auto" is the model's own level: claude knows which
 			m.effortTurn = false
 			m.send(protocol.GetSettings{RequestID: "settings-effort"})
@@ -576,8 +613,8 @@ func (m *Model) handleEvent(ev protocol.Event) {
 			m.windows = map[string]int{}
 		}
 		maps.Copy(m.windows, ev.ContextWindows)
-		if ev.IsError && !interrupted && strings.TrimSpace(ev.Text) != "" {
-			m.failure = cmp.Or(m.failure, failureState(ev.Text))
+		if ev.IsError && !interrupted {
+			m.failure = cmp.Or(m.failure, failureState(ev.Text), "error")
 		}
 		if m.failure != "" { // what went wrong stays in the status until claude goes on
 			m.Status.State, m.Status.Alert, m.failure = m.failure, true, ""
@@ -608,6 +645,7 @@ func (m *Model) handleEvent(ev protocol.Event) {
 	case protocol.Exited:
 		first := m.Status.State != "exited"
 		m.Status.State, m.Status.Busy = "exited", false
+		m.naming, m.renameTurn = "", false // no reply to a /rename is coming
 		// The reason stays in the conversation.
 		report := "claude exited"
 		if ev.Err != nil {
@@ -645,6 +683,27 @@ func retryState(r protocol.APIRetry) string {
 		why = "overloaded"
 	}
 	return fmt.Sprintf("%s · retry %d/%d", why, r.Attempt, r.MaxRetries)
+}
+
+// compactedText says a compaction happened, as Claude Code does, with what it freed:
+// "Conversation compacted · 166k → 7k tokens".
+func compactedText(ev protocol.Compacted) string {
+	text := "Conversation compacted"
+	if ev.Trigger == "auto" {
+		text = "Conversation compacted automatically"
+	}
+	if ev.Before > 0 && ev.After > 0 {
+		text += fmt.Sprintf(" · %s → %s tokens", kTokens(ev.Before), kTokens(ev.After))
+	}
+	return text
+}
+
+// kTokens is a token count in thousands, rounded: "166k"; under a thousand as it is.
+func kTokens(n int) string {
+	if n < 1000 {
+		return strconv.Itoa(n)
+	}
+	return fmt.Sprintf("%dk", (n+500)/1000)
 }
 
 // turnState is the status of a turn a prompt starts: "compacting" for /compact, "thinking" else.
@@ -756,6 +815,9 @@ func (m *Model) working(state string) {
 	} else {
 		m.Status.State = state
 	}
+	if !m.Status.Busy { // a turn claude starts by itself, or one a replay plays
+		m.todoTurn()
+	}
 	m.Status.Busy = true
 }
 
@@ -850,12 +912,18 @@ func (m *Model) handleKey(k tea.KeyPressMsg) tea.Cmd {
 	case "ctrl+v":
 		return pasteClipboard
 	case "up":
+		if m.moveRow(-1) {
+			return nil
+		}
 		if m.queueAt >= 0 || len(m.Input.Text) == 0 && !m.browsing() && len(m.pending) > 0 {
 			m.walkQueue(-1)
 		} else {
 			m.recall(-1)
 		}
 	case "down":
+		if m.moveRow(+1) {
+			return nil
+		}
 		if m.queueAt >= 0 {
 			m.walkQueue(+1)
 		} else {
@@ -960,8 +1028,10 @@ func (m *Model) prompt(text string) tea.Cmd {
 		return nil
 	}
 	m.send(m.message(text))
+	m.todoTurn()
 	m.Status.State, m.Status.Busy, m.Status.Alert, m.cmdTurn = turnState(cmd, isCmd), true, false, isCmd
 	m.effortTurn = isCmd && cmd == "effort"
+	m.renameSent(text)
 	return nil
 }
 
@@ -1075,7 +1145,9 @@ func (m *Model) flush() {
 		}
 	}
 	m.send(m.message(strings.Join(m.pending[:n], "\n\n")))
-	first, isCmd := slash(m.pending[0])
+	m.todoTurn()
+	head := m.pending[0]
+	first, isCmd := slash(head)
 	at := len(m.Chat)
 	if m.Status.Busy && at > 0 && m.Chat[at-1].Kind == AssistantEntry {
 		at-- // keep the streaming reply last, as local command output does
@@ -1094,6 +1166,7 @@ func (m *Model) flush() {
 	}
 	if !m.Status.Busy { // forwarding text mid-turn leaves the active turn's state alone
 		m.cmdTurn, m.effortTurn = isCmd, isCmd && first == "effort"
+		m.renameSent(head)
 		m.Status.State, m.Status.Busy, m.Status.Alert = turnState(first, isCmd), true, false
 	}
 }
