@@ -30,6 +30,19 @@ type selection struct {
 	released time.Time       // when the button let go and what it covers was copied
 }
 
+// chatInserted keeps a copied block attached to its entry. An insertion during a
+// drag cancels it rather than copying text that moved under the selection.
+func (m *Model) chatInserted(at int) {
+	switch {
+	case m.mouseDown && m.sel.chat:
+		m.onRelease, m.sel = nil, selection{}
+	case m.sel.block != "" && m.sel.code.entry >= at:
+		m.sel.code.entry++
+	case m.sel.chat:
+		m.sel.drag = false // keep the copy's note after its rows move
+	}
+}
+
 // chatBlock is a block of code of a reply's in the conversation: the block-th of entry. Neither
 // changes as the chat is drawn again, another width or more of a reply streamed.
 type chatBlock struct {
@@ -236,6 +249,7 @@ func (m *Model) dragTo(x, y int) {
 		to = m.chatPoint(x, y)
 	}
 	if to != m.sel.from {
+		m.onRelease = nil
 		m.sel.drag = true
 	}
 	m.sel.to = to

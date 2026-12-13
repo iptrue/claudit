@@ -103,6 +103,7 @@ func (m *Model) bang(command string) tea.Cmd {
 	if m.Status.Busy && at > 0 && m.Chat[at-1].Kind == AssistantEntry {
 		at-- // keep the streaming reply last, as local output does
 	}
+	m.chatInserted(at)
 	m.Chat = slices.Insert(m.Chat, at, ChatEntry{Kind: CommandEntry, Bang: command, At: m.clock()})
 	id, dir := m.bangs, m.Sim.State().Root
 	return func() tea.Msg {

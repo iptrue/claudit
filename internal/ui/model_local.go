@@ -71,6 +71,7 @@ func (m *Model) local(output string) {
 	if m.Status.Busy && at > 0 && m.Chat[at-1].Kind == AssistantEntry {
 		at--
 	}
+	m.chatInserted(at)
 	m.Chat = slices.Insert(m.Chat, at, ChatEntry{Kind: CommandEntry, Text: output, At: m.clock()})
 }
 

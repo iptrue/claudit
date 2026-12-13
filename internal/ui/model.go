@@ -124,6 +124,7 @@ type Model struct {
 	context   protocol.Context    // how full main's context was at its last model call
 	windows   map[string]int      // the context window of each model, from the turns' results
 	pending   []string            // prompts typed while claude works, held until a quiet period or its turn ends
+	queueHeld bool                // a queued flush waits for the mouse button to be released
 	pendingAt time.Time           // when a prompt was last queued or its edit saved
 	queueAt   int                 // index in pending of the prompt taken into the prompt to edit; -1 for none
 
@@ -348,12 +349,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.onRelease = nil
 		cmd = m.copySelection()
+		if m.queueHeld {
+			m.release()
+		}
 	case tea.FocusMsg:
 		m.Away = false
 	case tea.BlurMsg:
 		m.onDrag = nil
 		m.Away = true
 		m.mouseDown = false
+		m.onRelease, m.sel = nil, selection{}
+		if m.queueHeld {
+			m.release()
+		}
 	}
 	if !m.Away || m.Status.Busy { // the user saw it, or claude works again
 		m.unseen = ""
@@ -500,7 +508,7 @@ func (m *Model) handleEvent(ev protocol.Event) {
 		}
 	case protocol.Reset:
 		m.Chat, m.chatLines, m.ChatScroll, m.btwSaid = nil, chatCache{}, 0, nil
-		m.forgetBlock() // its entry is gone: no other entry takes its place
+		m.onRelease, m.sel = nil, selection{}
 		m.context, m.todo = protocol.Context{}, todo{}
 		m.named, m.naming = "", ""
 		m.local("Conversation cleared")
@@ -1138,6 +1146,11 @@ func (m *Model) release() {
 // since claude reads only a whole message as a command; what follows it waits for the next turn.
 // A prompt being edited holds itself and those after it back, so they go in their order.
 func (m *Model) flush() {
+	if m.mouseDown { // keep the text under a held click or selection stable
+		m.queueHeld = true
+		return
+	}
+	m.queueHeld = false
 	end := len(m.pending)
 	if m.queueAt >= 0 {
 		end = m.queueAt
@@ -1164,6 +1177,7 @@ func (m *Model) flush() {
 	}
 	for i, p := range m.pending[:n] {
 		if !isCmd { // a command goes alone and stays out of the chat
+			m.chatInserted(at)
 			m.Chat = slices.Insert(m.Chat, at, ChatEntry{Kind: UserEntry, Text: p, At: m.clock(), open: m.queuedOpened(i), pastes: m.pastesOf(p)})
 			at++
 		} else {
