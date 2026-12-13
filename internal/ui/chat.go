@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
@@ -548,7 +549,7 @@ func renderStatus(st Status, hints []string, width int) string {
 	// made has its note there instead, light blue, fading.
 	hintStyle := styleDim
 	if st.Noted > 0 {
-		hints, hintStyle = []string{drawNoted}, lipgloss.NewStyle().Foreground(theme.Mix(theme.Bg, copiedColor, st.Noted))
+		hints, hintStyle = []string{cmp.Or(st.Note, drawNoted)}, lipgloss.NewStyle().Foreground(theme.Mix(theme.Bg, copiedColor, st.Noted))
 	}
 	inner := width - 4
 	budget := ansi.StringWidth(dot + " " + strings.Join(steady, sep))

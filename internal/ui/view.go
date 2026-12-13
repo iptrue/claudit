@@ -157,7 +157,10 @@ func (m *Model) View() tea.View {
 		parts = append(parts, chat)
 	}
 	parts = append(parts, tasks...)
-	m.Status.Noted = m.sel.noted(m.Now)
+	m.Status.Noted, m.Status.Note = m.sel.noted(m.Now), ""
+	if b := noteBright(m.noteAt, m.Now); b > 0 && !m.sel.released.After(m.noteAt) { // a copy made since says its own
+		m.Status.Noted, m.Status.Note = b, m.noteText
+	}
 	border := theme.Border
 	if bangInput(m.Input.Text) && !m.PanelFocus {
 		border = theme.Pink // the shell mode, as Claude Code marks it

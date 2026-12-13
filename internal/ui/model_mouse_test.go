@@ -590,11 +590,11 @@ func TestViewDimsUnderPopup(t *testing.T) {
 	}
 }
 
-// A click on a ! command in claude's reply puts it in the prompt, the shell mode on, to edit or
-// send: a fenced block's whole text, an inline one's whole line however it wraps, the blank after
-// the "!" gone as if typed. What the prompt
-// said goes to the kill buffer and the history is no longer browsed. A click on a prompt, a drag,
-// or a popup opened before the release puts nothing.
+// A click on a ! command in claude's reply puts it in an empty prompt, the shell mode on, to edit
+// or send: a fenced block's whole text, an inline one's whole line however it wraps, the blank
+// after the "!" gone as if typed. A prompt with text, typed or recalled from the history, stays as
+// it is, and so does the kill buffer; the status line says the prompt is not empty. A click on a
+// prompt, a drag, or a popup opened before the release puts nothing.
 func TestModelMouseClickBang(t *testing.T) {
 	m, sent := modelMouseNew(t)
 	long := "! gh auth login --hostname git.example.com --scopes repo,read:org,workflow --web"
@@ -607,17 +607,47 @@ func TestModelMouseClickBang(t *testing.T) {
 	if !m.browsing() || string(m.Input.Text) != "earlier" {
 		t.Fatalf("recalled %q", string(m.Input.Text))
 	}
+	m.Input.killed = []rune("cut")
 
+	// A recalled prompt is a draft: the click leaves it, and says so.
 	modelMouseClick(t, m, "gcloud auth login")
-	if got := string(m.Input.Text); got != "!gcloud auth login" || m.Input.Cursor != len(m.Input.Text) || !bangInput(m.Input.Text) || m.browsing() {
-		t.Fatalf("prompt %q, cursor %d, browsing %v", got, m.Input.Cursor, m.browsing())
+	if got := string(m.Input.Text); got != "earlier" || m.Input.Cursor != len("earlier") || !m.browsing() || string(m.Input.killed) != "cut" {
+		t.Fatalf("prompt %q, cursor %d, browsing %v, killed %q", got, m.Input.Cursor, m.browsing(), string(m.Input.killed))
+	}
+	if v := ansi.Strip(m.View().Content); !strings.Contains(v, "prompt is not empty") {
+		t.Errorf("no hint over a recalled prompt:\n%s", v)
+	}
+	modelAt(m, noteHold+noteFade) // the hint fades as the copy's note does
+	m.Update(tickMsg(modelT0.Add(noteHold + noteFade)))
+	if v := ansi.Strip(m.View().Content); strings.Contains(v, "prompt is not empty") {
+		t.Error("the hint stays")
+	}
+
+	// A draft typed in is left too, and nothing is sent.
+	m.Update(tickMsg(modelAt(m, 0)))
+	m.Input = Input{killed: []rune("cut")}
+	modelPress(m, inputTyped("my draft")...)
+	modelMouseClick(t, m, "gcloud auth login")
+	if got := string(m.Input.Text); got != "my draft" || m.Input.Cursor != len("my draft") || bangInput(m.Input.Text) || string(m.Input.killed) != "cut" || len(*sent) != 0 {
+		t.Fatalf("prompt %q, cursor %d, killed %q, sent %#v", got, m.Input.Cursor, string(m.Input.killed), *sent)
+	}
+	if v := ansi.Strip(m.View().Content); !strings.Contains(v, "prompt is not empty") {
+		t.Errorf("no hint over a draft:\n%s", v)
+	}
+
+	// An empty prompt takes the command; the kill buffer is as it was, with no hint.
+	m.Input = Input{killed: []rune("cut")}
+	m.histAt = len(m.history)
+	m.Update(tickMsg(modelAt(m, 10*time.Second))) // the draft's hint has faded
+	modelMouseClick(t, m, "gcloud auth login")
+	if got := string(m.Input.Text); got != "!gcloud auth login" || m.Input.Cursor != len(m.Input.Text) || !bangInput(m.Input.Text) || m.browsing() || string(m.Input.killed) != "cut" {
+		t.Fatalf("prompt %q, cursor %d, browsing %v, killed %q", got, m.Input.Cursor, m.browsing(), string(m.Input.killed))
 	}
 	if !strings.Contains(m.View().Content, styleBang.Render("! ")) {
 		t.Error("the prompt is not in the shell mode")
 	}
-	m.Update(inputKey("ctrl+y"))
-	if got := string(m.Input.Text); got != "!gcloud auth loginearlier" || len(*sent) != 0 {
-		t.Errorf("ctrl+y: prompt %q, sent %#v", got, *sent)
+	if v := ansi.Strip(m.View().Content); strings.Contains(v, "prompt is not empty") || len(*sent) != 0 {
+		t.Errorf("a hint over an empty prompt, or sent %#v", *sent)
 	}
 
 	m.Input = Input{}
@@ -660,9 +690,33 @@ func TestModelMouseClickBang(t *testing.T) {
 	}
 }
 
-// A click on a ! command while a queued prompt is being edited and claude's turn has ended does
-// not send the queue: the prompt holds the command, the queued prompt stays as it was and goes
-// after a quiet period of its own.
+// A prompt of blanks and line breaks alone counts as empty: the click replaces it with the
+// command, with no hint, and the kill buffer is as it was.
+func TestModelMouseClickBangBlankPrompt(t *testing.T) {
+	m, sent := modelMouseNew(t)
+	m.Status.State = "idle"
+	m.Chat = []ChatEntry{
+		{Kind: UserEntry, Text: "how do I log in?"},
+		{Kind: AssistantEntry, Text: "Run `! gcloud auth login`"},
+	}
+	// no blank prompt of three lines: the conversation is left with no row then
+	for _, blank := range []string{" ", "\t", "\n", "  \n "} {
+		blanks := []rune(blank)
+		m.Input = Input{Text: blanks, Cursor: len(blanks), killed: []rune("cut")}
+		modelMouseClick(t, m, "gcloud auth login")
+		if got := string(m.Input.Text); got != "!gcloud auth login" || m.Input.Cursor != len(m.Input.Text) || string(m.Input.killed) != "cut" || len(*sent) != 0 {
+			t.Fatalf("over %q: prompt %q, cursor %d, killed %q, sent %#v", blank, got, m.Input.Cursor, string(m.Input.killed), *sent)
+		}
+		if v := ansi.Strip(m.View().Content); strings.Contains(v, "prompt is not empty") {
+			t.Errorf("a hint over %q", blank)
+		}
+	}
+}
+
+// A click on a ! command while a queued prompt is being edited leaves the prompt as it is when it
+// has text. When its text is cut out, the prompt takes the command, and with claude's turn ended
+// the click does not send the queue: the queued prompt stays as it was and goes after a quiet
+// period of its own.
 func TestModelMouseClickBangKeepsQueue(t *testing.T) {
 	m, sent := modelMouseNew(t)
 	m.Status.Busy, m.Status.State = true, "thinking"
@@ -679,6 +733,18 @@ func TestModelMouseClickBangKeepsQueue(t *testing.T) {
 		t.Fatalf("the turn's end sent %#v", *sent)
 	}
 	modelAt(m, 10*time.Second)
+	modelMouseClick(t, m, "ls -la") // the prompt has text: it stays, in the queue
+	if len(*sent) != 0 || !slices.Equal(m.pending, []string{"Fix it", "And the docs"}) || string(m.Input.Text) != "Fix it" || m.queueAt != 0 {
+		t.Fatalf("sent %#v, pending %q, prompt %q, queueAt %d", *sent, m.pending, string(m.Input.Text), m.queueAt)
+	}
+	if v := ansi.Strip(m.View().Content); !strings.Contains(v, "prompt is not empty") {
+		t.Errorf("no hint over a queued prompt:\n%s", v)
+	}
+
+	modelPress(m, inputKey("ctrl+u")) // its text is cut out
+	if m.queueAt != 0 || len(m.Input.Text) != 0 {
+		t.Fatalf("queueAt %d, prompt %q", m.queueAt, string(m.Input.Text))
+	}
 	modelMouseClick(t, m, "ls -la")
 	if len(*sent) != 0 || !slices.Equal(m.pending, []string{"Fix it", "And the docs"}) || string(m.Input.Text) != "!ls -la" || m.queueAt != -1 {
 		t.Fatalf("sent %#v, pending %q, prompt %q, queueAt %d", *sent, m.pending, string(m.Input.Text), m.queueAt)

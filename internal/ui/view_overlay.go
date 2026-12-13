@@ -107,7 +107,7 @@ var drawHelpRows = [][2]string{
 	{"ctrl+v", "paste the picture on the clipboard; drop picture files to attach them"},
 	{"↑ ↓", "previous prompts; queued prompts first, edited in their place"},
 	{"!", "a shell command, run in the project; claude gets it and its output and goes on"},
-	{"click a !", "a ! command in claude's reply goes into the prompt, to edit or send"},
+	{"click a !", "a ! command in claude's reply goes into an empty prompt, to edit or send; a prompt with text keeps it"},
 	{"/", "slash commands: ↑/↓ pick, tab complete, enter run; a typo is held back, enter again sends it"},
 	{"/rename", "name the conversation: the window's title and /resume show the name"},
 	{"esc", "show every agent again, else stop a ! command, else interrupt claude, else clear the prompt, else quit (twice; confirms unfinished tasks)"},

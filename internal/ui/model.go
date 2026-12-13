@@ -64,6 +64,8 @@ type Model struct {
 	chatLines  chatCache         // drawn chat entries, kept by View
 	zones      []zone            // what clicks act on, written by View
 	sel        selection         // the text the mouse drags over; View writes what it covers
+	noteText   string            // what the status line's last note said in place of the hints, besides a copy's
+	noteAt     time.Time         // when it was said; zero for none
 	scroll     ideview.Scroll    // how far the wheel scrolled the IDE's panes; View forgets those it no longer draws
 	termCache  ideview.TermCache // wrapped row counts for the visible terminals
 	burst      wheelBurst        // the wheel events Filter held back since the last frame of a scroll
@@ -163,7 +165,8 @@ type Status struct {
 	Effort  string  // of the model: "low" … "max"; "" when not known, for a model without efforts, or "auto" until claude tells its level
 	State   string  // "starting", "idle", "thinking", "responding", "running", "waiting for you", "exited"
 	Busy    bool    // the agent is working: show a spinner
-	Noted   float64 // a copy to the clipboard just made: how bright its note is in place of the hints, 1 down to 0
+	Noted   float64 // a copy to the clipboard just made, or another note: how bright it is in place of the hints, 1 down to 0
+	Note    string  // what the note says; "" for the note of a copy
 	Frame   int     // spinner frame
 	Usage   string  // rate-limit use, "5h 9% · 7d 58% · fable 3%", or the cost, "$0.0123", without limits
 	Elapsed string  // how long the current turn has run, e.g. "12s"; "" between turns
@@ -374,7 +377,7 @@ func (m *Model) tickInterval() time.Duration {
 // while claude starts, a copied selection and its note going out.
 func (m *Model) animating() bool {
 	return m.Status.State == "starting" || !m.popupAt.IsZero() && m.Now.Sub(m.popupAt) < drawPopupDrop ||
-		m.sel.noted(m.Now) > 0 // it outlasts the selection's light
+		m.sel.noted(m.Now) > 0 || noteBright(m.noteAt, m.Now) > 0 // it outlasts the selection's light
 }
 
 func (m *Model) nextTick() tea.Cmd {

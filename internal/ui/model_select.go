@@ -30,6 +30,8 @@ const (
 	noteHold  = time.Second
 	noteFade  = 300 * time.Millisecond
 	drawNoted = "copied to clipboard"
+
+	drawPromptBusy = "prompt is not empty" // a click on a ! command of claude's finds a draft
 )
 
 // copiedColor is the light blue of a copy: the status line's note of it, the flash of what it took.
@@ -58,10 +60,22 @@ func (s selection) lit(now time.Time) color.Color {
 // noted is how bright the status line's note of the copy of s is at now: 1 from the release, down
 // to 0 over noteFade after noteHold; 0 for no copy.
 func (s selection) noted(now time.Time) float64 {
-	if s.released.IsZero() {
+	return noteBright(s.released, now)
+}
+
+// noteBright is how bright a note made at since is at now: 1 for noteHold, then down to 0 over
+// noteFade; 0 for none made.
+func noteBright(since, now time.Time) float64 {
+	if since.IsZero() {
 		return 0
 	}
-	return 1 - min(max(float64(now.Sub(s.released)-noteHold)/float64(noteFade), 0), 1)
+	return 1 - min(max(float64(now.Sub(since)-noteHold)/float64(noteFade), 0), 1)
+}
+
+// note shows text in the status line in place of the hints, as the note of a copy is, then fades
+// it; it is lit as the copy's is, and the copy's, if made later, takes its place.
+func (m *Model) note(text string) {
+	m.noteText, m.noteAt = text, m.clock()
 }
 
 // selectAt starts a selection at a press on (x, y), in the text of the topmost zone there.

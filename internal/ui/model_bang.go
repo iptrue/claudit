@@ -64,21 +64,25 @@ func bangCommand(text string) (string, bool) {
 
 // takeBang puts a ! command of claude's in the prompt, the cursor at its end, to edit or send as
 // if typed: the shell mode turns on, its "!" standing for the blanks after it ("! ls" as "!ls").
-// What the prompt said goes to the kill buffer, for ctrl+y; a queued prompt taken into it to edit
-// stays as it was, in the queue, which is not sent by the click even if claude's turn has ended
-// meanwhile: it goes after a quiet period of its own. Under a popup or the help it does nothing.
+// Only an empty prompt takes it, one of blanks and line breaks alone as well: one with a draft, a
+// recalled prompt or a queued prompt that has text keeps it, and the status line says why; the
+// kill buffer is not touched. A queued prompt that was emptied to edit stays as it was, in the
+// queue, which is not sent by the click even if claude's turn has ended meanwhile: it goes after
+// a quiet period of its own. Under a popup or the help it does nothing.
 func (m *Model) takeBang(command string) {
 	if m.Popup != nil || m.ShowHelp {
 		return
 	}
-	m.Input.kill(0, len(m.Input.Text))
-	killed := m.Input.killed
+	if strings.TrimSpace(string(m.Input.Text)) != "" {
+		m.note(drawPromptBusy)
+		return
+	}
 	if m.queueAt >= 0 {
 		m.pendingAt = m.clock() // as when its edit is saved: the queue is not due yet
 	}
 	m.histAt, m.queueAt = len(m.history), -1
 	text := []rune("!" + strings.TrimLeft(strings.TrimPrefix(command, "!"), " \t"))
-	m.Input = Input{Text: text, Cursor: len(text), killed: killed}
+	m.Input = Input{Text: text, Cursor: len(text), killed: m.Input.killed}
 }
 
 // bang runs a ! command off the UI's way: one at a time, not in a replay.
