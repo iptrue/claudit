@@ -88,7 +88,7 @@ func (m *Model) message(text string) protocol.UserMessage {
 }
 
 // pastedTexts is text with the pasted texts back in place of their placeholders, for a ! command
-// to run what was pasted; a picture's placeholder stays.
+// to run and a side question to ask what was pasted; a picture's placeholder stays.
 func (m *Model) pastedTexts(text string) string {
 	return placeholderRe.ReplaceAllStringFunc(text, func(p string) string {
 		if a, ok := m.attached[p]; ok && a.image == nil {
