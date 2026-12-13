@@ -30,8 +30,21 @@ var (
 // Source line breaks are kept, and long lines wrap, code too; a fence that is still streaming
 // counts as code to the end.
 func drawMarkdown(src string, w int) []string {
-	out, _ := drawMarkdownAs(src, w, false)
+	out, _, _ := drawMarkdownAs(src, w, false)
 	return out
+}
+
+// drawCodeBlock is a fenced block of code as drawn: lines from to to (past its last) of what
+// drawMarkdown drew, a row of the bar each; text is what it holds, as written, for a click to copy.
+type drawCodeBlock struct {
+	from, to int
+	text     string
+}
+
+// drawMarkdownCode is drawMarkdown with where its blocks of code went.
+func drawMarkdownCode(src string, w int) ([]string, []drawCodeBlock) {
+	out, _, code := drawMarkdownAs(src, w, false)
+	return out, code
 }
 
 // drawBangHit is a "! command" of claude's as drawn: cells x0 to x1 of line y; a click there
@@ -46,12 +59,13 @@ type drawBangHit struct {
 // each part of it. A "!" block's bar is pink, as the shell mode's "!", and so is an inline one.
 // A table's cells have no hits, so their "! command"s are code as any.
 func drawMarkdownBangs(src string, w int) (out []string, hits []drawBangHit) {
-	return drawMarkdownAs(src, w, true)
+	out, hits, _ = drawMarkdownAs(src, w, true)
+	return out, hits
 }
 
 // drawMarkdownAs is drawMarkdownBangs, or drawMarkdown when bangs is false: a place where a click
 // puts nothing in the prompt shows a "! command" as code, not pink.
-func drawMarkdownAs(src string, w int, bangs bool) (out []string, hits []drawBangHit) {
+func drawMarkdownAs(src string, w int, bangs bool) (out []string, hits []drawBangHit, code []drawCodeBlock) {
 	w = max(1, w)
 	flow := func(spans []drawSpan, first, hang string) {
 		drawn, at := drawFlowBangs(spans, w, first, hang)
@@ -65,9 +79,10 @@ func drawMarkdownAs(src string, w int, bangs bool) (out []string, hits []drawBan
 	for i := 0; i < len(lines); i++ {
 		line := strings.TrimRight(lines[i], " \r")
 		trimmed := strings.TrimSpace(line)
-		start, from := i, len(out)
+		start, from, fenced := i, len(out), false
 		switch {
 		case strings.HasPrefix(trimmed, "```"):
+			fenced = true
 			lang := strings.TrimSpace(strings.TrimPrefix(trimmed, "```"))
 			for i++; i < len(lines) && !strings.HasPrefix(strings.TrimSpace(lines[i]), "```"); i++ {
 				if w-2 < 2 { // too narrow to wrap into anything readable
@@ -78,8 +93,8 @@ func drawMarkdownAs(src string, w int, bangs bool) (out []string, hits []drawBan
 				// long line lost its end (a draft to send, a command). The line is highlighted
 				// whole and its colour goes on past the wrap: the rest of a comment or a string
 				// is not code.
-				code := lipgloss.Wrap(ideview.Highlight(drawClean(lines[i]), lang), w-2, "")
-				for part := range strings.SplitSeq(code, "\n") {
+				wrapped := lipgloss.Wrap(ideview.Highlight(drawClean(lines[i]), lang), w-2, "")
+				for part := range strings.SplitSeq(wrapped, "\n") {
 					out = append(out, styleRule.Render("│ ")+drawFit(part, w-2))
 				}
 			}
@@ -123,6 +138,10 @@ func drawMarkdownAs(src string, w int, bangs bool) (out []string, hits []drawBan
 				}
 			}
 		}
+		if fenced && len(out) > from {
+			indent := len(lines[start]) - len(strings.TrimLeft(lines[start], " "))
+			code = append(code, drawCodeBlock{from: from, to: len(out), text: drawFenceText(lines[start+1:min(i, len(lines))], indent)})
+		}
 	}
 	for len(out) > 0 && out[len(out)-1] == "" {
 		out = out[:len(out)-1]
@@ -130,7 +149,36 @@ func drawMarkdownAs(src string, w int, bangs bool) (out []string, hits []drawBan
 	for i, l := range out {
 		out[i] = drawTrunc(l, w) // a wide rune cannot be split when w is tiny
 	}
-	return out, hits
+	return out, hits, code
+}
+
+// drawFenceText is what a fenced block of code holds, for a copy: its lines as written, the blank
+// ones around them trimmed, and the indent of the fence (up to that many blanks of each line, as
+// CommonMark has it: a fence in a list item is indented with the item); what the chat cannot show
+// (escape sequences, other controls) goes, and the format characters that reorder or hide what is
+// written (bidirectional controls, a zero-width space).
+func drawFenceText(block []string, indent int) string {
+	text := strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\t' && unicode.IsControl(r) {
+			return -1
+		}
+		return drawNoFormat(r)
+	}, ansi.Strip(strings.Join(block, "\n")))
+	lines := strings.Split(text, "\n")
+	for i, l := range lines {
+		cut := 0
+		for cut < indent && cut < len(l) && l[cut] == ' ' {
+			cut++
+		}
+		lines[i] = l[cut:]
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return strings.Join(lines, "\n")
 }
 
 // drawFenceBang is the command a fenced block of code holds when its first line that says
@@ -224,9 +272,13 @@ func drawSpansAs(s string, base lipgloss.Style, bangs bool) []drawSpan {
 	return spans
 }
 
-// drawNoFormat drops the format characters from a text, for strings.Map.
+// drawNoFormat drops from a text the format characters that reorder or hide what is written, for
+// strings.Map: the bidirectional controls and the zero-width space. The others of the class stay:
+// a joiner holds an emoji together, a non-joiner a word, a soft hyphen is part of one.
 func drawNoFormat(r rune) rune {
-	if unicode.Is(unicode.Cf, r) {
+	switch {
+	case r == '\u200b', r == '\u200e', r == '\u200f', r == '\u061c',
+		r >= '\u202a' && r <= '\u202e', r >= '\u2066' && r <= '\u2069':
 		return -1
 	}
 	return r

@@ -694,3 +694,128 @@ func TestDrawMarkdownCodeWraps(t *testing.T) {
 		t.Errorf("w 4: %q", lines)
 	}
 }
+
+// chatCodeText is the text of the rows of block b among lines as drawn: past the bar, the blanks at
+// a row's end trimmed.
+func chatCodeText(lines []string, b drawCodeBlock) string {
+	var rows []string
+	for _, l := range lines[b.from:b.to] {
+		part, ok := strings.CutPrefix(ansi.Strip(l), "│ ")
+		if !ok {
+			return "no bar on " + l
+		}
+		rows = append(rows, strings.TrimRight(part, " "))
+	}
+	return strings.Join(rows, "\n")
+}
+
+// A block of code is found where it is drawn, a row of its bar each, with what it holds as
+// written. A reply drops its blank lines, not a block's: it keeps the block on its rows.
+func TestChatMarkdownCode(t *testing.T) {
+	draft := "Коллеги, привет!  Черновик   длинный, перенос   по словам и   без потерь"
+	block := draft + "\n        indented words that wrap here too\n\nshort"
+	src := "Send this:\n\n```text\n\n" + block + "\n\n```\nthen `x` and\n```\nmake login\n```"
+	for _, w := range []int{24, 3, 80} {
+		lines, code := drawMarkdownCode(src, w)
+		if len(code) != 2 {
+			t.Fatalf("w %d: blocks %+v", w, code)
+		}
+		if b := code[0]; b.text != block || b.to <= b.from {
+			t.Errorf("w %d: %q from %d to %d\n%s", w, b.text, b.from, b.to, ansi.Strip(strings.Join(lines, "\n")))
+		}
+		if b := code[1]; b.text != "make login" || w > 3 && !strings.Contains(ansi.Strip(lines[b.from]), "make") {
+			t.Errorf("w %d: the second block %+v", w, b)
+		}
+		if w == 24 && code[0].to-code[0].from < 6 {
+			t.Errorf("nothing wrapped: %+v", code[0])
+		}
+
+		dense, code := drawReplyCode(src, w)
+		b := code[0]
+		if b.text != block || b.to-b.from != code[0].to-code[0].from {
+			t.Errorf("w %d: a reply's block from %d to %d", w, b.from, b.to)
+		}
+		if w == 80 && chatCodeText(dense, b) != "\n"+draft+"\n        indented words that wrap here too\n\nshort\n" { // the blank lines in it are rows of its bar
+			t.Errorf("w %d: a reply's block from %d to %d is drawn as %q", w, b.from, b.to, chatCodeText(dense, b))
+		}
+		if b.from == 0 || strings.Contains(ansi.Strip(dense[b.from-1]), "│") || b.to < len(dense) && strings.HasPrefix(ansi.Strip(dense[b.to]), "│") {
+			t.Errorf("w %d: the block is not on rows %d to %d", w, b.from, b.to)
+		}
+	}
+	if _, code := drawEntryBlocks(ChatEntry{Kind: AssistantEntry, Text: src, Bash: true}, 40); code != nil {
+		t.Errorf("a Bash line has blocks: %+v", code)
+	}
+	if _, code := drawEntryBlocks(ChatEntry{Kind: UserEntry, Text: src}, 40); code != nil {
+		t.Errorf("a prompt has blocks: %+v", code)
+	}
+}
+
+// What a block of code holds is its lines as written, indent kept, the blank ones around them
+// trimmed; escape sequences, controls and the characters that reorder what is written go, a tab
+// stays.
+func TestChatFenceText(t *testing.T) {
+	got := drawFenceText([]string{"", "  ", "  x\r", "\x1b[31my\x1b[0m\u202e\t\u200bz", "", "w", " ", ""}, 0)
+	if want := "  x\ny\tz\n\nw"; got != want {
+		t.Errorf("%q, want %q", got, want)
+	}
+	if got := drawFenceText([]string{"", " "}, 0); got != "" {
+		t.Errorf("blank: %q", got)
+	}
+}
+
+// A fence indented, as one in a list item is, takes that much of each line away, as CommonMark
+// has it: no more than the line has, and only blanks; what is indented past it stays.
+func TestChatFenceIndent(t *testing.T) {
+	src := "1. Run:\n   ```yaml\n   a: 1\n     b: 2\n  c: 3\n\n\td: 4\n x\n   ```\n2. Then:\n```\n  keep\n```"
+	_, code := drawMarkdownCode(src, 60)
+	if len(code) != 2 {
+		t.Fatalf("blocks %+v", code)
+	}
+	if want := "a: 1\n  b: 2\nc: 3\n\n\td: 4\nx"; code[0].text != want {
+		t.Errorf("in the item: %q, want %q", code[0].text, want)
+	}
+	if code[1].text != "  keep" {
+		t.Errorf("not indented: %q", code[1].text)
+	}
+	if _, code := drawMarkdownCode("1. Run:\n   ```yaml\n   a: 1\n   b: 2", 60); len(code) != 1 || code[0].text != "a: 1\nb: 2" { // still streaming
+		t.Errorf("streaming: %+v", code)
+	}
+}
+
+// The characters that reorder or hide what is written go from a copy; the others of the format
+// class stay: the joiner of an emoji, a non-joiner, a soft hyphen.
+func TestChatNoFormat(t *testing.T) {
+	family := "\U0001F468\u200d\U0001F469\u200d\U0001F467"
+	keep := family + " \u0645\u200c\u0646 co\u00adop"
+	if got := drawFenceText([]string{keep}, 0); got != keep {
+		t.Errorf("%q, want %q", got, keep)
+	}
+	for _, r := range []rune{'\u200b', '\u200e', '\u200f', '\u061c', '\u202a', '\u202e', '\u2066', '\u2069'} {
+		if got := drawFenceText([]string{"a" + string(r) + "b"}, 0); got != "ab" {
+			t.Errorf("U+%04X stays: %q", r, got)
+		}
+	}
+	for _, r := range []rune{'\u2029', '\u2065', '\u202f', '\u200a'} { // next to the ranges, not in them
+		if got := drawFenceText([]string{"a" + string(r) + "b"}, 0); got != "a"+string(r)+"b" {
+			t.Errorf("U+%04X goes: %q", r, got)
+		}
+	}
+}
+
+// A row of the chat says which line of its entry it draws, a blank one that it draws none.
+func TestDrawChatLinesOwners(t *testing.T) {
+	entries := []ChatEntry{
+		{Kind: UserEntry, Text: "one"},
+		{Kind: AssistantEntry, Text: "a\nb\nc"},
+		{Kind: UserEntry, Text: "two"},
+	}
+	_, _, owners := drawChatLines(new(chatCache), entries, 40, 0)
+	want := []chatRow{{0, 0}, {1, 0}, {1, 1}, {1, 2}, {-1, 0}, {2, 0}}
+	if !slices.Equal(owners, want) {
+		t.Errorf("owners %v, want %v", owners, want)
+	}
+	_, _, shown := renderChat(new(chatCache), entries, 40, 2, 2) // from the reply's second line, not its first
+	if want := []chatRow{{1, 1}, {1, 2}}; !slices.Equal(shown, want) {
+		t.Errorf("shown %v, want %v", shown, want)
+	}
+}

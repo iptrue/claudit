@@ -37,6 +37,7 @@ type chatCache struct {
 	width   int
 	entries []ChatEntry // each entry as it was when drawn
 	lines   [][]string
+	code    [][]drawCodeBlock
 	hits    [][]pasteHit // where on its lines each entry's pasted texts are drawn
 }
 
@@ -59,10 +60,16 @@ func (c *chatCache) draw(i int, e ChatEntry, w int) []string {
 		c.entries = append(c.entries, ChatEntry{Kind: -1}) // never equal to a real entry
 		c.lines = append(c.lines, nil)
 		c.hits = append(c.hits, nil)
+		c.code = append(c.code, nil)
 	}
 	if c.entries[i] != e {
 		c.entries[i] = e
-		c.lines[i], c.hits[i] = drawEntryHits(e, w)
+		c.hits[i], c.code[i] = nil, nil
+		if e.Kind == AssistantEntry && !e.Bash {
+			c.lines[i], c.code[i] = drawEntryBlocks(e, w)
+		} else {
+			c.lines[i], c.hits[i] = drawEntryHits(e, w)
+		}
 	}
 	return c.lines[i]
 }
@@ -79,6 +86,15 @@ func (c *chatCache) pasteAt(i, line, x int) string {
 		}
 	}
 	return ""
+}
+
+// codeOf is the blocks of code in the lines of entry i as draw drew them last, by its index among
+// them.
+func (c *chatCache) codeOf(i int) []drawCodeBlock {
+	if i < 0 || i >= len(c.code) {
+		return nil
+	}
+	return c.code[i]
 }
 
 // drawChatTime is the room at the right of the chat for the time of a message, "  15:04"; a chat
@@ -120,7 +136,7 @@ func drawChatLines(cache *chatCache, entries []ChatEntry, tw, aw int) (lines, ti
 		}
 		prompt := e.Kind == UserEntry && !e.Answer && prev.Kind != UserEntry && prev.Kind != CaretEntry
 		if (prompt || prev.Answer) && len(lines) > 0 {
-			lines, times, owners = append(lines, ""), append(times, ""), append(owners, chatRow{-1, -1})
+			lines, times, owners = append(lines, ""), append(times, ""), append(owners, chatRow{entry: -1})
 		}
 		prev = e
 		for j, l := range drawn {
@@ -149,7 +165,7 @@ func renderChat(cache *chatCache, entries []ChatEntry, width, height, scroll int
 	top := height - (end - from) // tail-aligned: short logs sit right above the input
 	for i := range rows {
 		var l string
-		shown[i] = chatRow{-1, -1}
+		shown[i] = chatRow{entry: -1}
 		if i >= top {
 			k := from + i - top
 			l, shown[i] = "  "+lines[k], owners[k]
@@ -364,6 +380,46 @@ func drawBangAt(e ChatEntry, w, y, x int) string {
 		}
 	}
 	return ""
+}
+
+// drawReplyCode renders a reply of claude's into lines of at most w cells with no line blank, and
+// where its blocks of code went among them.
+func drawReplyCode(text string, w int) ([]string, []drawCodeBlock) {
+	lines, _, code := drawMarkdownAs(text, w, true)
+	dense, at := make([]string, 0, len(lines)), make([]int, len(lines)+1) // at: where each line went
+	for i, l := range lines {
+		at[i] = len(dense)
+		if strings.TrimSpace(ansi.Strip(l)) != "" {
+			dense = append(dense, l)
+		}
+	}
+	at[len(lines)] = len(dense)
+	for i := range code { // a block's rows are never blank: the bar is on each
+		code[i].from, code[i].to = at[code[i].from], at[code[i].to]
+	}
+	return dense, code
+}
+
+// drawEntryBlocks is drawEntry with where the blocks of code went among the lines, drawn with
+// them; a reply of claude's has them, not a Bash call's line or a prompt.
+func drawEntryBlocks(e ChatEntry, w int) ([]string, []drawCodeBlock) {
+	if e.Kind != AssistantEntry || e.Bash || strings.TrimSpace(e.Text) == "" {
+		return drawEntry(e, w), nil
+	}
+	lines, code := drawReplyCode(e.Text, w-2)
+	return drawReplyGutter(lines), code
+}
+
+// drawReplyGutter puts lines of what claude says after its "›", the rest under it.
+func drawReplyGutter(lines []string) []string {
+	for i, l := range lines {
+		gutter := "  "
+		if i == 0 {
+			gutter = styleReply.Render("› ")
+		}
+		lines[i] = gutter + l
+	}
+	return lines
 }
 
 // drawBang renders a ! command as typed after a "!", then what it printed under a "⎿", as Claude

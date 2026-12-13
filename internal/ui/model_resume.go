@@ -146,6 +146,7 @@ func (m *Model) resumed(msg historyMsg) {
 	m.Popup, m.queue = nil, nil
 	m.exited(m.clock())
 	m.Chat, m.chatLines, m.ChatScroll, m.btwSaid = nil, chatCache{}, 0, nil
+	m.forgetBlock() // its entry is gone: no other entry takes its place
 	m.todoResumed(msg.tasks)
 	cmd := false // the last prompt was a slash command: it stays out of the chat, as live
 	for _, h := range msg.history {

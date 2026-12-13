@@ -189,7 +189,8 @@ func (m *Model) clickIDE(key string) tea.Cmd {
 
 // clickChat acts on release unless the press starts a selection: it opens a paste,
 // inserts a suggested command, or shows where a Bash call ran. The keys return to the prompt.
-func (m *Model) clickChat(call, bang string, paste func(), o ideview.Options, w, h int) tea.Cmd {
+func (m *Model) clickChat(call, bang string, paste func(), block *chatBlock, box image.Rectangle, o ideview.Options, w, h int) tea.Cmd {
+	refocus := m.PanelFocus
 	m.PanelFocus = false
 	m.onRelease = nil
 	switch {
@@ -197,6 +198,9 @@ func (m *Model) clickChat(call, bang string, paste func(), o ideview.Options, w,
 		m.onRelease = paste
 	case bang != "":
 		m.onRelease = func() { m.takeBang(bang) }
+	case block != nil && !refocus:
+		b := *block
+		m.onRelease = func() { m.copyBlock(b, box) }
 	case call != "" && h > 0:
 		m.onRelease = func() { m.showCall(call, o, w, h) }
 	}

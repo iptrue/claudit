@@ -18,7 +18,69 @@ type selection struct {
 	from, to image.Point     // where the press was, where the mouse is
 	drag     bool            // the mouse moved with the button down: there is something to copy
 	text     string          // what it covers, as the last frame drew it
+	block    string          // what a block of code clicked holds, as written: what it copies instead
+	code     chatBlock       // the block clicked, to light it where the chat draws it
+	gone     bool            // that block is not on screen
 	released time.Time       // when the button let go and what it covers was copied
+}
+
+// chatBlock is a block of code of a reply's in the conversation: the block-th of entry. Neither
+// changes as the chat is drawn again, another width or more of a reply streamed.
+type chatBlock struct {
+	entry, block int
+}
+
+// chatBlockAt is the block of code that row r of the chat is a row of, by its index among the
+// entry's blocks; false for none.
+func (m *Model) chatBlockAt(r chatRow) (chatBlock, bool) {
+	for i, b := range m.chatLines.codeOf(r.entry) {
+		if r.line >= b.from && r.line < b.to {
+			return chatBlock{entry: r.entry, block: i}, true
+		}
+	}
+	return chatBlock{}, false
+}
+
+// copyBlock selects the rows of block c as the chat draws it now, in box, as a drag over them
+// would, to copy what it holds as written as the button lets go: a block still streaming has more
+// of it than at the press.
+func (m *Model) copyBlock(c chatBlock, box image.Rectangle) {
+	code := m.chatLines.codeOf(c.entry)
+	if c.block >= len(code) {
+		return
+	}
+	text := code[c.block].text
+	m.sel = selection{box: box, from: box.Min, to: box.Min, drag: true, text: text, block: text, code: c}
+}
+
+// forgetBlock lets go of the block of code that was clicked, its light gone out or the chat it was
+// in cleared: no frame lights it again, and the entry it names is not another's.
+func (m *Model) forgetBlock() {
+	if m.sel.block != "" {
+		m.sel.block, m.sel.code, m.sel.gone = "", chatBlock{}, true
+	}
+}
+
+// lightBlock puts the ends of the selection of a block of code clicked on the rows of the block
+// among shown, the rows of the chat from row top of the screen, in box; the rows are gone from
+// the screen when it scrolled away.
+func (m *Model) lightBlock(shown []chatRow, top int, box image.Rectangle) {
+	first, last := -1, -1
+	if code := m.chatLines.codeOf(m.sel.code.entry); m.sel.code.block < len(code) {
+		b := code[m.sel.code.block]
+		for i, r := range shown {
+			if r.entry == m.sel.code.entry && r.line >= b.from && r.line < b.to {
+				if first < 0 {
+					first = i
+				}
+				last = i
+			}
+		}
+	}
+	m.sel.box, m.sel.gone = box, first < 0
+	if first >= 0 {
+		m.sel.from, m.sel.to = image.Pt(box.Min.X, top+first), image.Pt(box.Max.X-1, top+last)
+	}
 }
 
 // How a copied selection goes out: a flash as the button lets go, lit a moment, so that the copy

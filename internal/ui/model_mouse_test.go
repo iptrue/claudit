@@ -19,6 +19,7 @@ import (
 	"github.com/pixelbender/claudit/internal/ide"
 	"github.com/pixelbender/claudit/internal/ideview"
 	"github.com/pixelbender/claudit/internal/protocol"
+	"github.com/pixelbender/claudit/internal/sessions"
 	"github.com/pixelbender/claudit/internal/theme"
 )
 
@@ -798,5 +799,274 @@ func TestModelMouseClickBash(t *testing.T) {
 	screen := ansi.Strip(m.View().Content)
 	if !strings.Contains(screen, "# Run the tests") || !strings.Contains(screen, "go test ./...") {
 		t.Errorf("the terminal does not show the call:\n%s", screen)
+	}
+}
+
+// modelCodeDraft is a reply's block of code that holds a draft longer than a row of the chat 100
+// cells wide.
+const modelCodeDraft = "Коллеги, привет!  Черновик   длинный, перенос   по словам, и строка не теряет ни   одного пробела до конца"
+
+// modelCodeNew is a reply with that block, a line indented after the draft, and another block.
+func modelCodeNew(t *testing.T) *Model {
+	t.Helper()
+	m, _ := modelMouseNew(t)
+	m.Chat = []ChatEntry{{Kind: AssistantEntry, Text: "Черновик:\n```text\n" + modelCodeDraft + "\n    вторая строка\n```\nи вход:\n```\nmake login\n```"}}
+	m.View()
+	return m
+}
+
+// modelCodeRelease presses and lets go the left button at (x, y), without playing what the
+// release starts: it would copy. It returns that command.
+func modelCodeRelease(m *Model, x, y int) tea.Cmd {
+	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	_, cmd := m.Update(tea.MouseReleaseMsg{X: x, Y: y, Button: tea.MouseLeft})
+	return cmd
+}
+
+// modelCodeLit is the screen rows that m lights as a copy of a block: the first and the last, -1
+// for none.
+func modelCodeLit(m *Model) (first, last int) {
+	r, g, b, _ := selFlashBg.RGBA()
+	lit := fmt.Sprintf("48;2;%d;%d;%d", r>>8, g>>8, b>>8)
+	first, last = -1, -1
+	for y, row := range strings.Split(m.View().Content, "\n") {
+		if strings.Contains(row, lit) {
+			if first < 0 {
+				first = y
+			}
+			last = y
+		}
+	}
+	return first, last
+}
+
+// A click on a row of a block of code copies what it holds as written, a wrapped line whole and
+// without the bar, lit on the block's rows and noted as a copied selection is; a click elsewhere in
+// the reply copies nothing, and a drag copies what it covers as it did.
+func TestModelMouseClickCode(t *testing.T) {
+	want := modelCodeDraft + "\n    вторая строка"
+	for _, at := range []string{"вторая строка", "Коллеги", "до конца"} {
+		m := modelCodeNew(t)
+		x, y := modelMouseAt(t, m, at)
+		cmd := modelCodeRelease(m, x, y)
+		if cmd == nil || m.sel.text != want {
+			t.Errorf("a click on %q copied %q, command %v", at, m.sel.text, cmd != nil)
+		}
+		first, last := modelCodeLit(m)
+		_, top := modelMouseAt(t, m, "Коллеги")
+		_, end := modelMouseAt(t, m, "вторая строка")
+		if m.sel.text != want { // the frame drawn after keeps what the selection holds
+			t.Errorf("a click on %q: after a frame the selection holds %q", at, m.sel.text)
+		}
+		if first != top || last != end || !strings.Contains(ansi.Strip(m.View().Content), drawNoted) {
+			t.Errorf("a click on %q: lit rows %d to %d, the block is on %d to %d, noted %v", at, first, last, top, end, strings.Contains(ansi.Strip(m.View().Content), drawNoted))
+		}
+	}
+
+	m := modelCodeNew(t)
+	for _, at := range []string{"Черновик:", "и вход:"} { // the row above the first block, the row below it
+		x, y := modelMouseAt(t, m, at)
+		if cmd := modelCodeRelease(m, x, y); cmd != nil || m.sel.drag {
+			t.Errorf("a click on the prose %q copied", at)
+		}
+		if first, _ := modelCodeLit(m); first != -1 {
+			t.Errorf("a click on the prose %q lit rows", at)
+		}
+	}
+
+	x, y := modelMouseAt(t, m, "вторая строка")
+	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: x + 5, Y: y, Button: tea.MouseLeft})
+	m.View()
+	if _, cmd := m.Update(tea.MouseReleaseMsg{X: x + 5, Y: y, Button: tea.MouseLeft}); cmd == nil || m.sel.text != "вторая" {
+		t.Errorf("a drag copied %q", m.sel.text)
+	}
+
+	x, y = modelMouseAt(t, m, "make login")
+	if cmd := modelCodeRelease(m, x, y); cmd == nil || m.sel.text != "make login" {
+		t.Errorf("a click on the second block copied %q", m.sel.text)
+	}
+}
+
+// A block of code in a long conversation, scrolled to show only its end, is copied whole and lit on
+// the rows of it that show; scrolled out of sight, it lights nothing.
+func TestModelMouseClickCodeScrolled(t *testing.T) {
+	m, _ := modelMouseNew(t)
+	m.Chat = []ChatEntry{{Kind: AssistantEntry, Text: "```\nb1\nb2\nb3\nb4\nb5\nb6\n```"}}
+	for i := range 20 {
+		m.Chat = append(m.Chat, ChatEntry{Kind: AssistantEntry, Text: fmt.Sprintf("after %02d", i)})
+	}
+	for _, w := range []int{100, 60} {
+		m.Update(tea.WindowSizeMsg{Width: w, Height: 30})
+		m.ChatScroll = 0
+		for i := 0; i < 80 && !(modelMouseHas(m, "b4") && !modelMouseHas(m, "b1")); i++ {
+			m.scrollChat(1)
+		}
+		if !modelMouseHas(m, "b4") || modelMouseHas(m, "b1") {
+			t.Fatalf("width %d: no scroll shows b4 without b1", w)
+		}
+		x, y := modelMouseAt(t, m, "b4")
+		cmd := modelCodeRelease(m, x, y)
+		if cmd == nil || m.sel.text != "b1\nb2\nb3\nb4\nb5\nb6" {
+			t.Errorf("width %d: copied %q", w, m.sel.text)
+		}
+		first, last := modelCodeLit(m)
+		if m.sel.text != "b1\nb2\nb3\nb4\nb5\nb6" {
+			t.Errorf("width %d: after a frame the selection holds %q", w, m.sel.text)
+		}
+		_, b6 := modelMouseAt(t, m, "b6")
+		if first < 0 || last != b6 || modelMouseHas(m, "b1") || first > y {
+			t.Errorf("width %d: lit rows %d to %d, b4 is on %d and b6 on %d", w, first, last, y, b6)
+		}
+		m.ChatScroll = 0
+		if first, _ := modelCodeLit(m); first != -1 || modelMouseHas(m, "b6") {
+			t.Errorf("width %d: scrolled away, still lit from row %d", w, first)
+		}
+		m.sel = selection{}
+	}
+}
+
+// modelMouseHas reports whether text is on the screen as m draws it.
+func modelMouseHas(m *Model, text string) bool {
+	return strings.Contains(ansi.Strip(m.View().Content), text)
+}
+
+// A block of code still streaming copies what it holds as the button lets go, the lines that came
+// in after the press too, and is lit on all of them.
+func TestModelMouseClickCodeStreaming(t *testing.T) {
+	m, _ := modelMouseNew(t)
+	for i := range 12 { // the conversation fills the room it has, so that the block has rows to grow on
+		m.Chat = append(m.Chat, ChatEntry{Kind: AssistantEntry, Text: fmt.Sprintf("before %02d", i)})
+	}
+	m.Chat = append(m.Chat, ChatEntry{Kind: AssistantEntry, Text: "```\necho 1\necho 2"})
+	x, y := modelMouseAt(t, m, "echo 1")
+	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	m.Chat[12].Text += "\necho 3\n```\ndone"
+	m.View()
+	_, cmd := m.Update(tea.MouseReleaseMsg{X: x, Y: y, Button: tea.MouseLeft})
+	if cmd == nil || m.sel.text != "echo 1\necho 2\necho 3" {
+		t.Errorf("copied %q", m.sel.text)
+	}
+	first, last := modelCodeLit(m)
+	_, top := modelMouseAt(t, m, "echo 1")
+	_, end := modelMouseAt(t, m, "echo 3")
+	if first != top || last != end || end-top != 2 {
+		t.Errorf("lit rows %d to %d, the block is on %d to %d", first, last, top, end)
+	}
+}
+
+// A click copies a block's tabs and blanks at a line's end as written.
+func TestModelMouseClickCodeAsWritten(t *testing.T) {
+	m, _ := modelMouseNew(t)
+	m.Chat = []ChatEntry{{Kind: AssistantEntry, Text: "```make\nall:\n\tgo build ./...   \n```"}}
+	x, y := modelMouseAt(t, m, "all:")
+	if cmd := modelCodeRelease(m, x, y); cmd == nil || m.sel.text != "all:\n\tgo build ./...   " {
+		t.Errorf("a click copied %q", m.sel.text)
+	}
+}
+
+// Between the press on a block of code and the release, the window narrowed or an entry above
+// grown, the block pressed is copied and lit where it is drawn then; one that is no more is not
+// copied.
+func TestModelMouseClickCodeMoved(t *testing.T) {
+	press := func(m *Model, text string) (x, y int) {
+		x, y = modelMouseAt(t, m, text)
+		m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+		return x, y
+	}
+	release := func(m *Model, x, y int, want, first, last string) {
+		t.Helper()
+		m.View()
+		_, cmd := m.Update(tea.MouseReleaseMsg{X: x, Y: y, Button: tea.MouseLeft})
+		if (cmd != nil) != (want != "") || want != "" && m.sel.text != want {
+			t.Errorf("copied %q, want %q", m.sel.text, want)
+		}
+		if want == "" {
+			return
+		}
+		from, to := modelCodeLit(m)
+		_, top := modelMouseAt(t, m, first)
+		_, end := modelMouseAt(t, m, last)
+		if from != top || to != end {
+			t.Errorf("lit rows %d to %d, the block is on %d to %d", from, to, top, end)
+		}
+	}
+
+	m, _ := modelMouseNew(t)
+	m.Chat = []ChatEntry{{Kind: AssistantEntry, Text: "```\n" + strings.TrimSpace(strings.Repeat("word ", 30)) + "\n```\nmid\n```\nB1\nB2\n```"}}
+	x, y := press(m, "B1")
+	m.Update(tea.WindowSizeMsg{Width: 40, Height: 30})
+	release(m, x, y, "B1\nB2", "B1", "B2")
+
+	m, _ = modelMouseNew(t)
+	m.Chat = []ChatEntry{{Kind: CommandEntry, Bang: "ls"}, {Kind: AssistantEntry, Text: "```\na1\na2\n```"}}
+	x, y = press(m, "a1")
+	m.Chat[0].Text = "one\ntwo\nthree\nfour"
+	release(m, x, y, "a1\na2", "a1", "a2")
+
+	m, _ = modelMouseNew(t)
+	m.Chat = []ChatEntry{{Kind: AssistantEntry, Text: "```\nc1\n```"}}
+	x, y = press(m, "c1")
+	m.Chat[0].Text = "no code now"
+	release(m, x, y, "", "", "")
+}
+
+// The click that gives the keys back to the prompt from the agents panel only does that: it copies
+// nothing and lights nothing; the next click on the block copies it.
+func TestModelMouseClickCodeRefocus(t *testing.T) {
+	m := modelCodeNew(t)
+	x, y := modelMouseAt(t, m, "вторая строка")
+	m.PanelFocus = true
+	if cmd := modelCodeRelease(m, x, y); cmd != nil || m.sel.drag || m.sel.text != "" || m.PanelFocus {
+		t.Errorf("the first click: command %v, selected %v, copied %q, panel focus %v", cmd != nil, m.sel.drag, m.sel.text, m.PanelFocus)
+	}
+	if first, _ := modelCodeLit(m); first != -1 || strings.Contains(ansi.Strip(m.View().Content), drawNoted) {
+		t.Errorf("the first click lit rows from %d", first)
+	}
+	want := modelCodeDraft + "\n    вторая строка"
+	if cmd := modelCodeRelease(m, x, y); cmd == nil || m.sel.text != want {
+		t.Errorf("the second click copied %q", m.sel.text)
+	}
+}
+
+// When the light of a copied block is out the block is let go: no frame looks for it again. Before,
+// it stays lit.
+func TestModelMouseClickCodeFade(t *testing.T) {
+	m := modelCodeNew(t)
+	x, y := modelMouseAt(t, m, "make login")
+	if cmd := modelCodeRelease(m, x, y); cmd == nil {
+		t.Fatal("a click on the block copied nothing")
+	}
+	m.Now = m.sel.released.Add(selHold)
+	if m.View(); m.sel.block == "" || m.sel.code != (chatBlock{entry: 0, block: 1}) {
+		t.Errorf("still lit, the block is let go: %q %+v", m.sel.block, m.sel.code)
+	}
+	m.Now = m.sel.released.Add(selHold + selFade)
+	m.View()
+	if m.sel.block != "" || m.sel.code != (chatBlock{}) {
+		t.Errorf("the light is out, the block is kept: %q %+v", m.sel.block, m.sel.code)
+	}
+	if first, _ := modelCodeLit(m); first != -1 {
+		t.Errorf("lit from row %d after the fade", first)
+	}
+}
+
+// A block copied is let go when the conversation is cleared or another is resumed: the entry it
+// names is not another's, whose block would be lit in its place.
+func TestModelMouseClickCodeCleared(t *testing.T) {
+	for name, clear := range map[string]func(m *Model){
+		"clear":  func(m *Model) { modelEvents(m, protocol.Reset{}) },
+		"resume": func(m *Model) { m.Update(historyMsg{info: sessions.Info{ID: "a1"}}) },
+	} {
+		m := modelCodeNew(t)
+		x, y := modelMouseAt(t, m, "make login")
+		if cmd := modelCodeRelease(m, x, y); cmd == nil || m.sel.block != "make login" {
+			t.Fatalf("%s: copied %q", name, m.sel.text)
+		}
+		clear(m)
+		m.Chat = []ChatEntry{{Kind: AssistantEntry, Text: "```\nx1\nx2\n```\n```\ny1\n```"}}
+		if first, _ := modelCodeLit(m); first != -1 || m.sel.block != "" || m.sel.code != (chatBlock{}) {
+			t.Errorf("%s: the new reply is lit from row %d, block %q", name, first, m.sel.block)
+		}
 	}
 }

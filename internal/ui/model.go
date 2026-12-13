@@ -492,6 +492,7 @@ func (m *Model) handleEvent(ev protocol.Event) {
 		}
 	case protocol.Reset:
 		m.Chat, m.chatLines, m.ChatScroll, m.btwSaid = nil, chatCache{}, 0, nil
+		m.forgetBlock() // its entry is gone: no other entry takes its place
 		m.context, m.todo = protocol.Context{}, todo{}
 		m.named, m.naming = "", ""
 		m.local("Conversation cleared")
