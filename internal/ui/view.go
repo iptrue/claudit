@@ -137,12 +137,17 @@ func (m *Model) View() tea.View {
 	m.chatMax = chatMax
 	if tw, _ := drawChatWidths(w); chatH > 0 { // the text past the "›", short of the times
 		m.zones = append(m.zones, zone{y: ideH, w: w, h: chatH,
-			click: func(_, y int) tea.Cmd {
+			click: func(x, y int) tea.Cmd {
 				call := "" // a Bash line's: a click shows where it ran
-				if i := shown[y]; i >= 0 {
-					call = entries[i].Call
+				var paste func()
+				if r := shown[y]; r.entry >= 0 {
+					e := entries[r.entry]
+					call = e.Call
+					if p := m.chatLines.pasteAt(r.entry, r.line, x-2); p != "" { // a pasted text's: a click opens or closes it
+						paste = func() { m.togglePaste(r.entry, e, p) }
+					}
 				}
-				return m.clickChat(call, o, w, ideH)
+				return m.clickChat(call, paste, o, w, ideH)
 			},
 			text: func(int, int) image.Rectangle { return image.Rect(4, 0, 2+tw, chatH) }})
 	}

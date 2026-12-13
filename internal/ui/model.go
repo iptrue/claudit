@@ -123,7 +123,9 @@ type Model struct {
 	pendingAt time.Time           // when a prompt was last queued or its edit saved
 	queueAt   int                 // index in pending of the prompt taken into the prompt to edit; -1 for none
 
-	attached map[string]attachment // what the placeholders of long pastes and pictures stand for, by placeholder
+	attached   map[string]attachment // what the placeholders of long pastes and pictures stand for, by placeholder
+	pasteSets  map[string]*pasteSet  // the pasted texts of each prompt sent or queued, by its text
+	queuedOpen []string              // by index in pending, the placeholders of that prompt's pasted texts opened in the chat; may be shorter
 
 	bangRun  *bangRun // the ! command running; nil for none
 	bangs    int      // ! commands run, for their ids
@@ -155,6 +157,9 @@ type ChatEntry struct {
 	Bang     string         // a CommandEntry's: the ! command whose output Text is; "" while it runs
 	At       time.Time      // when it was said, shown grey at the right; zero for not known
 	Tokens   protocol.Usage // a prompt's: the tokens its turn took, zero for not known; not drawn while the count is wrong
+	open     string         // a prompt's: the placeholders of its pasted texts a click opened to their text, one after another
+	pastes   *pasteSet      // a prompt's: what its placeholders of pasted texts stand for; nil for none, or not known
+	queue    int            // a queued prompt's: its index in pending
 }
 
 // Status feeds the status line.
@@ -1009,7 +1014,7 @@ func (m *Model) prompt(text string) tea.Cmd {
 		return nil
 	}
 	if !isCmd {
-		m.Chat = append(m.Chat, ChatEntry{Kind: UserEntry, Text: text, At: m.clock()})
+		m.Chat = append(m.Chat, ChatEntry{Kind: UserEntry, Text: text, At: m.clock(), pastes: m.pastesOf(text)})
 	} else if !m.Status.Replay {
 		m.echoGoal(text)
 	}
@@ -1044,9 +1049,9 @@ func (m *Model) chatEntries() []ChatEntry {
 	}
 	for i, p := range m.pending {
 		if i != m.queueAt { // that one is in the prompt
-			e := ChatEntry{Kind: UserEntry, Text: p, Queued: true}
+			e := ChatEntry{Kind: UserEntry, Text: p, Queued: true, open: m.queuedOpened(i), pastes: m.pastesOf(p), queue: i}
 			if goal := goalCondition(p); goal != "" {
-				e.Kind, e.Text = CommandEntry, "Goal set: "+goal
+				e.Kind, e.Text, e.open, e.pastes = CommandEntry, "Goal set: "+goal, "", nil
 			}
 			entries = append(entries, e)
 		}
@@ -1092,6 +1097,9 @@ func (m *Model) keepQueued() bool {
 	text := tidy(string(m.Input.Text))
 	if text == "" {
 		m.pending = slices.Delete(m.pending, m.queueAt, m.queueAt+1)
+		if m.queueAt < len(m.queuedOpen) {
+			m.queuedOpen = slices.Delete(m.queuedOpen, m.queueAt, m.queueAt+1)
+		}
 	} else {
 		m.pending[m.queueAt] = text
 	}
@@ -1142,15 +1150,16 @@ func (m *Model) flush() {
 	if m.Status.Busy && at > 0 && m.Chat[at-1].Kind == AssistantEntry {
 		at-- // keep the streaming reply last, as local command output does
 	}
-	for _, p := range m.pending[:n] {
+	for i, p := range m.pending[:n] {
 		if !isCmd { // a command goes alone and stays out of the chat
-			m.Chat = slices.Insert(m.Chat, at, ChatEntry{Kind: UserEntry, Text: p, At: m.clock()})
+			m.Chat = slices.Insert(m.Chat, at, ChatEntry{Kind: UserEntry, Text: p, At: m.clock(), open: m.queuedOpened(i), pastes: m.pastesOf(p)})
 			at++
 		} else {
 			m.echoGoal(p)
 		}
 	}
 	m.pending = m.pending[n:]
+	m.queuedOpen = m.queuedOpen[min(n, len(m.queuedOpen)):]
 	if m.queueAt >= 0 {
 		m.queueAt -= n
 	}
