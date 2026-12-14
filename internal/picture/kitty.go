@@ -27,18 +27,18 @@ func Query() string {
 var AskCell = ansi.WindowOp(ansi.RequestCellSizeWinOp)
 
 // Possible reports whether the terminal that env describes may draw kitty's Unicode placeholders,
-// so that it is worth asking: kitty and Ghostty do; tmux, screen and zellij do not pass the
-// protocol on; WezTerm speaks the protocol but draws the placeholders as characters; Konsole draws
-// them as characters too. KITTY_WINDOW_ID alone says nothing: another terminal started from kitty
-// keeps it.
+// so that it is worth asking: kitty, Ghostty and cmux, which embeds Ghostty, do; tmux, screen and
+// zellij do not pass the protocol on; WezTerm speaks the protocol but draws the placeholders as
+// characters; Konsole draws them as characters too. KITTY_WINDOW_ID alone says nothing: another
+// terminal started from kitty keeps it.
 func Possible(getenv func(string) string) bool {
 	term, prog := getenv("TERM"), getenv("TERM_PROGRAM")
 	switch {
 	case getenv("TMUX") != "" || getenv("STY") != "" || getenv("ZELLIJ") != "" || getenv("KONSOLE_VERSION") != "" ||
 		strings.HasPrefix(term, "screen") || strings.HasPrefix(term, "tmux"):
 		return false
-	case prog == "ghostty":
-		return term == "xterm-ghostty" || term == ""
+	case prog == "ghostty": // cmux draws with Ghostty's renderer and keeps TERM as xterm-256color
+		return term == "xterm-ghostty" || term == "" || getenv("CMUX_SURFACE_ID") != ""
 	case prog == "kitty":
 		return true
 	case prog != "": // another terminal run from one of them keeps their variables

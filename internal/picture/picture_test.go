@@ -191,7 +191,7 @@ func TestRemoveAndQuery(t *testing.T) {
 	}
 }
 
-// Kitty and Ghostty are asked, directly or over ssh; tmux, screen, zellij, Konsole and the others
+// Kitty, Ghostty and cmux (Ghostty's renderer, its own TERM) are asked, directly or over ssh; tmux, screen, zellij, Konsole and the others
 // are not, and neither is a terminal that only keeps kitty's window id.
 func TestPossible(t *testing.T) {
 	tests := []struct {
@@ -208,6 +208,9 @@ func TestPossible(t *testing.T) {
 		{map[string]string{"TERM": "xterm-256color", "KITTY_WINDOW_ID": "1"}, false}, // the id alone
 		{map[string]string{"KITTY_WINDOW_ID": "1"}, false},
 		{map[string]string{"TERM_PROGRAM": "ghostty", "TERM": "xterm-256color"}, false},
+		{map[string]string{"TERM_PROGRAM": "ghostty", "TERM": "xterm-256color", "CMUX_SURFACE_ID": "E7"}, true}, // cmux
+		{map[string]string{"TERM_PROGRAM": "ghostty", "TERM": "xterm-256color", "CMUX_SURFACE_ID": "E7", "TMUX": "/tmp/tmux-1/default,1,0"}, false},
+		{map[string]string{"TERM_PROGRAM": "vscode", "TERM": "xterm-256color", "CMUX_SURFACE_ID": "E7"}, false}, // run from cmux
 		{map[string]string{"TERM_PROGRAM": "ghostty", "TMUX": "/tmp/tmux-1/default,1,0"}, false},
 		{map[string]string{"TERM": "xterm-kitty", "STY": "1.pts-0"}, false},
 		{map[string]string{"TERM": "xterm-kitty", "ZELLIJ": "0"}, false},
