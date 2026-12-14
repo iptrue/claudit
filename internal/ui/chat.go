@@ -1,12 +1,14 @@
 package ui
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -26,14 +28,30 @@ var styleBash = lipgloss.NewStyle().Foreground(theme.String)
 // styleBang marks the shell mode of the prompt, a "!" first, pink as in Claude Code.
 var styleBang = lipgloss.NewStyle().Foreground(theme.Pink)
 
+// stylePaste marks a pasted text's placeholder in a prompt of the chat as a click target: underlined,
+// as a link in claude's replies, in the colour of the prompt.
+func stylePaste(st lipgloss.Style) lipgloss.Style { return st.Underline(true) }
+
 // chatCache keeps the drawn lines of each chat entry, so a frame redraws only the entries that changed.
 type chatCache struct {
 	width   int
 	entries []ChatEntry // each entry as it was when drawn
 	lines   [][]string
-	marks   []chatMarks // the paths in each entry's lines
-	paths   *pathCheck  // finds them; nil underlines none
+	code    [][]drawCodeBlock
+	hits    [][]pasteHit // where on its lines each entry's pasted texts are drawn
+	marks   []chatMarks  // the paths in each entry's lines
+	paths   *pathCheck   // finds them; nil underlines none
 }
+
+// pasteHit is where a pasted text of a prompt is drawn on line line of its entry: cells [x0, x1),
+// its placeholder p, or, once opened, the first row of the text it stands for.
+type pasteHit struct {
+	line, x0, x1 int
+	p            string
+}
+
+// chatRow is what a row of the chat draws: line line of entry entry, -1 for none.
+type chatRow struct{ entry, line int }
 
 // draw returns the lines of entry i, drawing it again only when it changed.
 func (c *chatCache) draw(i int, e ChatEntry, w int) []string {
@@ -43,14 +61,45 @@ func (c *chatCache) draw(i int, e ChatEntry, w int) []string {
 	for len(c.entries) <= i {
 		c.entries = append(c.entries, ChatEntry{Kind: -1}) // never equal to a real entry
 		c.lines = append(c.lines, nil)
+		c.hits = append(c.hits, nil)
+		c.code = append(c.code, nil)
 		c.marks = append(c.marks, chatMarks{})
 	}
 	if c.entries[i] != e {
-		c.entries[i], c.lines[i] = e, drawEntry(e, w)
+		c.entries[i] = e
+		c.hits[i], c.code[i] = nil, nil
+		if e.Kind == AssistantEntry && !e.Bash {
+			c.lines[i], c.code[i] = drawEntryBlocks(e, w)
+		} else {
+			c.lines[i], c.hits[i] = drawEntryHits(e, w)
+		}
 		c.marks[i] = chatMarks{raw: c.lines[i]}
 	}
 	c.lines[i] = c.paths.mark(e, &c.marks[i], c.lines[i])
 	return c.lines[i]
+}
+
+// pasteAt is the placeholder of the pasted text entry i draws at cell x of its line line, as last
+// drawn; "" for none.
+func (c *chatCache) pasteAt(i, line, x int) string {
+	if i < 0 || i >= len(c.hits) {
+		return ""
+	}
+	for _, h := range c.hits[i] {
+		if h.line == line && x >= h.x0 && x < h.x1 {
+			return h.p
+		}
+	}
+	return ""
+}
+
+// codeOf is the blocks of code in the lines of entry i as draw drew them last, by its index among
+// them.
+func (c *chatCache) codeOf(i int) []drawCodeBlock {
+	if i < 0 || i >= len(c.code) {
+		return nil
+	}
+	return c.code[i]
 }
 
 // drawChatTime is the room at the right of the chat for the time of a message, "  15:04"; a chat
@@ -77,10 +126,10 @@ func drawChatCount(cache *chatCache, entries []ChatEntry, width int) int {
 
 // drawChatLines are the lines of the conversation tw cells wide, and beside each the time its
 // entry was said when it is the entry's first and aw leaves room for it, and the index of the
-// entry it draws (-1 for none). A blank line sets the user's prompts apart from what claude said
-// before them; claude's caret stands in its place. An answer to a popup's question sticks to the
-// question instead, and the blank line goes after it.
-func drawChatLines(cache *chatCache, entries []ChatEntry, tw, aw int) (lines, times []string, owners []int) {
+// entry it draws and the line of it (-1 for none). A blank line sets the user's prompts apart
+// from what claude said before them; claude's caret stands in its place. An answer to a popup's
+// question sticks to the question instead, and the blank line goes after it.
+func drawChatLines(cache *chatCache, entries []ChatEntry, tw, aw int) (lines, times []string, owners []chatRow) {
 	prev := ChatEntry{Kind: UserEntry}
 	for i, e := range entries {
 		drawn := cache.draw(i, e, tw)
@@ -92,7 +141,7 @@ func drawChatLines(cache *chatCache, entries []ChatEntry, tw, aw int) (lines, ti
 		}
 		prompt := e.Kind == UserEntry && !e.Answer && prev.Kind != UserEntry && prev.Kind != CaretEntry
 		if (prompt || prev.Answer) && len(lines) > 0 {
-			lines, times, owners = append(lines, ""), append(times, ""), append(owners, -1)
+			lines, times, owners = append(lines, ""), append(times, ""), append(owners, chatRow{entry: -1})
 		}
 		prev = e
 		for j, l := range drawn {
@@ -100,7 +149,7 @@ func drawChatLines(cache *chatCache, entries []ChatEntry, tw, aw int) (lines, ti
 			if j == 0 && aw > 0 && !e.At.IsZero() {
 				at = styleDim.Render(e.At.Format("15:04"))
 			}
-			lines, times, owners = append(lines, l), append(times, at), append(owners, i)
+			lines, times, owners = append(lines, l), append(times, at), append(owners, chatRow{i, j})
 		}
 	}
 	return lines, times, owners
@@ -108,8 +157,8 @@ func drawChatLines(cache *chatCache, entries []ChatEntry, tw, aw int) (lines, ti
 
 // renderChat draws the tail of the conversation, scrolled up by scroll lines, into exactly width×height cells:
 // each entry with the time it was said grey at the right of its first line. maxScroll is the largest
-// scroll that still shows something new; shown is the index of the entry each row draws, -1 for none.
-func renderChat(cache *chatCache, entries []ChatEntry, width, height, scroll int) (out string, maxScroll int, shown []int) {
+// scroll that still shows something new; shown is the entry and its line each row draws.
+func renderChat(cache *chatCache, entries []ChatEntry, width, height, scroll int) (out string, maxScroll int, shown []chatRow) {
 	tw, aw := drawChatWidths(width)
 	lines, times, owners := drawChatLines(cache, entries, tw, aw)
 
@@ -117,15 +166,16 @@ func renderChat(cache *chatCache, entries []ChatEntry, width, height, scroll int
 	scroll = min(max(scroll, 0), maxScroll)
 	end := len(lines) - scroll
 	from := max(0, end-height)
-	rows, shown := make([]string, height), make([]int, height)
+	rows, shown := make([]string, height), make([]chatRow, height)
 	top := height - (end - from) // tail-aligned: short logs sit right above the input
 	for i := range rows {
 		var l string
-		shown[i] = -1
+		shown[i] = chatRow{entry: -1}
 		if i >= top {
-			l, shown[i] = "  "+lines[from+i-top], owners[from+i-top]
-			if at := times[from+i-top]; at != "" {
-				l = "  " + drawFit(lines[from+i-top], tw) + "  " + at
+			k := from + i - top
+			l, shown[i] = "  "+lines[k], owners[k]
+			if at := times[k]; at != "" {
+				l = "  " + drawFit(lines[k], tw) + "  " + at
 			}
 		}
 		rows[i] = drawFit(l, width)
@@ -137,6 +187,13 @@ func renderChat(cache *chatCache, entries []ChatEntry, width, height, scroll int
 // while queued), a reply as markdown, the CLI's own reply as laid out, all after a "›". No line is
 // blank: every line of the chat says something.
 func drawEntry(e ChatEntry, w int) []string {
+	lines, _ := drawEntryHits(e, w)
+	return lines
+}
+
+// drawEntryHits is drawEntry and where on the lines a prompt's pasted texts are: a placeholder
+// underlined to click, unless a click opened it to its text.
+func drawEntryHits(e ChatEntry, w int) ([]string, []pasteHit) {
 	goal, isGoal := chatGoal(e)
 	if isGoal {
 		e.Kind, e.Text = UserEntry, goal
@@ -153,24 +210,41 @@ func drawEntry(e ChatEntry, w int) []string {
 		case e.Cut:
 			st, arrow = styleErr, "✗ "
 		}
-		lines := drawDense(drawWrap(e.Text, w-2))
+		lines, spans := drawPrompt(e, w-2)
+		var hits []pasteHit
 		for i, l := range lines {
 			prefix := "  "
 			if i == 0 {
 				prefix = arrow
 			}
-			lines[i] = st.Render(prefix + l)
+			var b strings.Builder
+			at := 0
+			for _, sp := range spans {
+				if sp.line != i {
+					continue
+				}
+				hits = append(hits, pasteHit{line: i, x0: 2 + ansi.StringWidth(l[:sp.b0]), x1: 2 + ansi.StringWidth(l[:sp.b1]), p: sp.p})
+				if !sp.open {
+					b.WriteString(st.Render(prefix + l[at:sp.b0]))
+					b.WriteString(stylePaste(st).Render(l[sp.b0:sp.b1]))
+					prefix, at = "", sp.b1
+				}
+			}
+			if at < len(l) {
+				b.WriteString(st.Render(prefix + l[at:]))
+			}
+			lines[i] = b.String()
 		}
-		return lines
+		return lines, hits
 	case AssistantEntry:
 		if strings.TrimSpace(e.Text) == "" {
-			return nil // a text block that has not streamed anything yet
+			return nil, nil // a text block that has not streamed anything yet
 		}
 		var lines []string
 		if e.Bash {
 			lines = drawStyled(drawDense(drawWrap(e.Text, w-2)), styleBash.Render)
 		} else {
-			lines = drawDense(drawMarkdown(e.Text, w-2))
+			lines, _ = drawReply(e.Text, w-2)
 		}
 		for i, l := range lines {
 			gutter := "  "
@@ -179,10 +253,10 @@ func drawEntry(e ChatEntry, w int) []string {
 			}
 			lines[i] = gutter + l
 		}
-		return lines
+		return lines, nil
 	case CommandEntry:
 		if e.Bang != "" {
-			return drawBang(e, w)
+			return drawBang(e, w), nil
 		}
 		lines := drawDense(drawCommand(e.Text, w-2))
 		for i, l := range lines {
@@ -192,12 +266,165 @@ func drawEntry(e ChatEntry, w int) []string {
 			}
 			lines[i] = gutter + l
 		}
-		return lines
+		return lines, nil
 	case CaretEntry:
 		// Under where claude's next words go, in main's colour: it is the first agent.
-		return []string{"  " + lipgloss.NewStyle().Foreground(drawAgentColor(0)).Render(e.Text)}
+		return []string{"  " + lipgloss.NewStyle().Foreground(drawAgentColor(0)).Render(e.Text)}, nil
 	}
-	return nil
+	return nil, nil
+}
+
+// pasteSpan is where a pasted text of a prompt is on line line of its layout: bytes [b0, b1), its
+// placeholder p, open when the text stands there instead.
+type pasteSpan struct {
+	line, b0, b1 int
+	p            string
+	open         bool
+}
+
+// drawPrompt lays out the text of prompt e, as drawWrap and drawDense would, w cells wide: a pasted
+// text's placeholder stays, or, opened, the text it stands for in its place; spans are where they
+// are on the lines, an opened text's on its first.
+func drawPrompt(e ChatEntry, w int) (lines []string, spans []pasteSpan) {
+	if e.pastes == nil {
+		return drawDense(drawWrap(e.Text, w)), nil
+	}
+	var b strings.Builder
+	var marks []pasteSpan // in b, the line not known yet
+	last := 0
+	for _, loc := range placeholderRe.FindAllStringIndex(e.Text, -1) {
+		p := e.Text[loc[0]:loc[1]]
+		text, ok := e.pastes.texts[p]
+		if !ok {
+			continue
+		}
+		b.WriteString(drawClean(e.Text[last:loc[0]]))
+		open := strings.Contains(e.open, p)
+		shown := p
+		if open {
+			shown = drawClean(text)
+		}
+		marks = append(marks, pasteSpan{b0: b.Len(), b1: b.Len() + len(shown), p: p, open: open})
+		b.WriteString(shown)
+		last = loc[1]
+	}
+	b.WriteString(drawClean(e.Text[last:]))
+	s := b.String()
+	lead := len(s) - len(strings.TrimLeft(s, "\n"))
+	s = strings.Trim(s, "\n")
+	w = max(1, w)
+	seen := make([]bool, len(marks)) // those found on a line already
+	at := 0                          // where in s the next line's text is
+	for _, l := range strings.Split(ansi.Wrap(s, w, ""), "\n") {
+		l = ansi.Truncate(l, w, "") // a wide rune cannot be split when w is 1
+		// The wrap only takes out spaces and line breaks: each rune of the line is the next of s
+		// that is it.
+		from := make([]int, 0, len(l)) // where in s each byte of l is
+		for j := 0; j < len(l); {
+			_, n := utf8.DecodeRuneInString(l[j:])
+			for at < len(s) && !strings.HasPrefix(s[at:], l[j:j+n]) {
+				_, k := utf8.DecodeRuneInString(s[at:])
+				at += k
+			}
+			for range n {
+				from = append(from, at)
+				at = min(at+1, len(s))
+			}
+			j += n
+		}
+		if strings.TrimSpace(l) == "" {
+			continue // no line is blank
+		}
+		for k, mk := range marks {
+			if mk.open && seen[k] { // an opened text takes a click on its first row only
+				continue
+			}
+			b0 := slices.IndexFunc(from, func(o int) bool { return o >= mk.b0-lead && o < mk.b1-lead })
+			if b0 < 0 {
+				continue
+			}
+			b1 := b0
+			for b1 < len(from) && from[b1] < mk.b1-lead {
+				b1++
+			}
+			spans = append(spans, pasteSpan{line: len(lines), b0: b0, b1: b1, p: mk.p, open: mk.open})
+			seen[k] = true
+		}
+		lines = append(lines, l)
+	}
+	return lines, spans
+}
+
+// drawReply renders a reply of claude's into lines of at most w cells: markdown, no line blank;
+// with where its "! command"s went.
+func drawReply(text string, w int) ([]string, []drawBangHit) {
+	lines, hits := drawMarkdownBangs(text, w)
+	dense, at := make([]string, 0, len(lines)), make([]int, len(lines)) // at: where each line went
+	for i, l := range lines {
+		at[i] = len(dense)
+		if strings.TrimSpace(ansi.Strip(l)) != "" {
+			dense = append(dense, l)
+		}
+	}
+	for i := range hits {
+		hits[i].y = at[hits[i].y]
+	}
+	return dense, hits
+}
+
+// drawBangAt is the "! command" of claude's that entry e, drawn w cells wide, shows at cell x of
+// its line y; "" for none. A Bash call's line and a prompt have none.
+func drawBangAt(e ChatEntry, w, y, x int) string {
+	if e.Kind != AssistantEntry || e.Bash || strings.TrimSpace(e.Text) == "" {
+		return ""
+	}
+	_, hits := drawReply(e.Text, w-2)
+	for _, h := range hits {
+		if h.y == y && x-2 >= h.x0 && x-2 < h.x1 { // past the "› "
+			return h.text
+		}
+	}
+	return ""
+}
+
+// drawReplyCode renders a reply of claude's into lines of at most w cells with no line blank, and
+// where its blocks of code went among them.
+func drawReplyCode(text string, w int) ([]string, []drawCodeBlock) {
+	lines, _, code := drawMarkdownAs(text, w, true)
+	dense, at := make([]string, 0, len(lines)), make([]int, len(lines)+1) // at: where each line went
+	for i, l := range lines {
+		at[i] = len(dense)
+		if strings.TrimSpace(ansi.Strip(l)) != "" {
+			dense = append(dense, l)
+		}
+	}
+	at[len(lines)] = len(dense)
+	for i := range code { // a block's rows are never blank: the bar is on each
+		code[i].from, code[i].to = at[code[i].from], at[code[i].to]
+	}
+	return dense, code
+}
+
+// drawEntryBlocks is drawEntry with where the blocks of code went among the lines, drawn with
+// them; a reply of claude's has them, not a Bash call's line or a prompt.
+func drawEntryBlocks(e ChatEntry, w int) ([]string, []drawCodeBlock) {
+	if e.Kind != AssistantEntry || e.Bash || strings.TrimSpace(e.Text) == "" {
+		return drawEntry(e, w), nil
+	}
+	lines, code := drawReplyCode(e.Text, w-2)
+	return drawReplyGutter(lines), code
+}
+
+// drawReplyGutter puts lines of what claude says after its "›", the rest under it.
+func drawReplyGutter(lines []string) []string {
+	for i, l := range lines {
+		gutter := "  "
+		if i == 0 {
+			gutter = styleReply.Render("› ")
+		}
+		lines[i] = gutter + l
+	}
+	return lines
 }
 
 // drawBang renders a ! command as typed after a "!", then what it printed under a "⎿", as Claude
@@ -512,7 +739,7 @@ func renderStatus(st Status, hints []string, width int) string {
 	// made has its note there instead, light blue, fading.
 	hintStyle := styleDim
 	if st.Noted > 0 {
-		hints, hintStyle = []string{drawNoted}, lipgloss.NewStyle().Foreground(theme.Mix(theme.Bg, copiedColor, st.Noted))
+		hints, hintStyle = []string{cmp.Or(st.Note, drawNoted)}, lipgloss.NewStyle().Foreground(theme.Mix(theme.Bg, copiedColor, st.Noted))
 	}
 	inner := width - 4
 	budget := ansi.StringWidth(dot + " " + strings.Join(steady, sep))

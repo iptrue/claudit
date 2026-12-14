@@ -50,6 +50,13 @@ func TestModelPathOpens(t *testing.T) {
 	file := chatPathMake(t, root, "internal/ui/chat.go")
 	other := chatPathMake(t, root, "docs/notes.md")
 	m.local("See internal/ui/chat.go:590 and docs/notes.md.")
+	modelPathSettle(m)
+	x, y := modelMouseAt(t, m, "internal/ui/chat.go:590")
+	m.Update(tea.MouseClickMsg{X: x - 1, Y: y, Button: tea.MouseLeft}) // the blank before it
+	m.Update(tea.MouseReleaseMsg{X: x - 1, Y: y, Button: tea.MouseLeft})
+	if v := m.Sim.State().Viewed; v != "" {
+		t.Fatalf("a click beside the path opened %q", v)
+	}
 	modelPathClick(t, m, "internal/ui/chat.go:590")
 	st := m.Sim.State()
 	if st.Viewed != file || st.FindTab(file) == nil || st.FindTab(file).Buf.Text() != "x" {
@@ -208,5 +215,30 @@ func TestModelPathOutside(t *testing.T) {
 	modelPathClick(t, m, "../sib/x.md")
 	if v := m.Sim.State().Viewed; v != "" {
 		t.Errorf("a path outside the project opened %q", v)
+	}
+}
+
+// A path in a ! command claude suggests or in a block of code is a part of it: a click on it puts
+// the command in the prompt, or copies the block, and opens nothing.
+func TestModelPathInCommand(t *testing.T) {
+	m, _ := modelMouseNew(t)
+	root := m.Sim.State().Root
+	chatPathMake(t, root, "docs/a.md")
+	chatPathMake(t, root, "docs/b.md")
+	m.Chat = []ChatEntry{{Kind: AssistantEntry, Text: "Run `! cat docs/a.md` or read\n```\nless docs/b.md\n```"}}
+	modelPathClick(t, m, "docs/a.md")
+	if got, v := string(m.Input.Text), m.Sim.State().Viewed; got != "!cat docs/a.md" || v != "" {
+		t.Fatalf("a click on a path in a command: prompt %q, viewed %q", got, v)
+	}
+	m.Input = Input{}
+	modelPathSettle(m)
+	x, y := modelMouseAt(t, m, "docs/b.md")
+	if cmd := modelCodeRelease(m, x, y); cmd == nil || m.sel.text != "less docs/b.md" || m.Sim.State().Viewed != "" {
+		t.Errorf("a click on a path in a block: copied %q, viewed %q", m.sel.text, m.Sim.State().Viewed)
+	}
+	m.PanelFocus = true // a click that takes the keys back from a pane copies nothing, nor opens
+	modelPathClick(t, m, "docs/b.md")
+	if v := m.Sim.State().Viewed; v != "" || m.PanelFocus {
+		t.Errorf("a click on a path in a block from a pane: viewed %q, focus %v", v, m.PanelFocus)
 	}
 }

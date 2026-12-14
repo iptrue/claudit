@@ -196,6 +196,7 @@ func TestChatPathWrapped(t *testing.T) {
 		return strings.Split(out, "\n")
 	}), "\n")
 	rows := drawPlainLines(out)
+	_, _, shown := renderChat(c, entries, w, h, 0)
 	var parts []string
 	for _, l := range strings.Split(out, "\n") {
 		if u := chatPathUnderlined(l); u != "" {
@@ -208,7 +209,7 @@ func TestChatPathWrapped(t *testing.T) {
 	clicked := map[string]int{}
 	for y, row := range rows {
 		for x := range row {
-			if to, ok := chatPathAt(c, entries, w, h, 0, x, y); ok {
+			if to, ok := c.pathAt(shown[y], x-2); ok {
 				clicked[to.path]++
 			}
 		}
@@ -219,7 +220,7 @@ func TestChatPathWrapped(t *testing.T) {
 	}
 	for y, row := range rows {
 		if x := strings.Index(row, "Saved"); x >= 0 {
-			if _, ok := chatPathAt(c, entries, w, h, 0, x, y); ok {
+			if _, ok := c.pathAt(shown[y], x-2); ok {
 				t.Error("a click on a word beside a path opens it")
 			}
 		}

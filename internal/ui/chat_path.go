@@ -646,30 +646,14 @@ func drawUnderline(s string, spans [][2]int) string {
 	return b.String()
 }
 
-// chatPathAt is the path at cell (x, y) of the chat renderChat draws width×height cells, scrolled
-// up by scroll lines; false for none.
-func chatPathAt(cache *chatCache, entries []ChatEntry, width, height, scroll, x, y int) (pathTarget, bool) {
-	tw, aw := drawChatWidths(width)
-	lines, _, owners := drawChatLines(cache, entries, tw, aw)
-	// The rows as renderChat lays them out: the tail of the lines, scroll lines up from the bottom.
-	scroll = min(max(scroll, 0), max(0, len(lines)-height))
-	end := len(lines) - scroll
-	from := max(0, end-height)
-	top := height - (end - from)
-	if y < top || y >= height {
+// pathAt is the path at cell x of line r.line of entry r.entry, as draw drew it last; false for
+// none.
+func (c *chatCache) pathAt(r chatRow, x int) (pathTarget, bool) {
+	if r.entry < 0 || r.entry >= len(c.marks) {
 		return pathTarget{}, false
 	}
-	k := from + y - top
-	i := owners[k]
-	if i < 0 || i >= len(cache.marks) {
-		return pathTarget{}, false
-	}
-	first := k // the entry's first line
-	for first > 0 && owners[first-1] == i {
-		first--
-	}
-	for _, l := range cache.marks[i].links {
-		if l.y == k-first && x-2 >= l.x0 && x-2 < l.x1 { // past the chat's margin
+	for _, l := range c.marks[r.entry].links {
+		if l.y == r.line && x >= l.x0 && x < l.x1 {
 			return l.to, true
 		}
 	}
