@@ -59,6 +59,12 @@ func TestViewHelp(t *testing.T) {
 			t.Errorf("help lacks %q:\n%s", want, out)
 		}
 	}
+	out = strings.Join(strings.Fields(ansi.Strip(renderHelp(100, 100))), " ")
+	for _, want := range []string{"click code a block of code in claude's reply is copied as written"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("help lacks %q:\n%s", want, out)
+		}
+	}
 	if out := ansi.Strip(renderHelp(60, 12)); !strings.Contains(out, "esc close") {
 		t.Errorf("short help:\n%s", out)
 	}

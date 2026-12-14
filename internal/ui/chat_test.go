@@ -270,6 +270,110 @@ func TestChatMarkdownWidth(t *testing.T) {
 	}
 }
 
+// A "! command" of claude's is found where it is drawn: every row of a fenced block whose first
+// line that says something starts with "!", its bar pink, the whole block its text; the cells of
+// an inline `! command`, pink too. Other code is not one.
+func TestChatMarkdownBangs(t *testing.T) {
+	lines, hits := drawMarkdownBangs("Log in:\n```bash\n\n! cd sub\nmake login\n\n```\nthen `! gh auth status` or `!= nil`\n```\ngit status\n```", 40)
+	want := []drawBangHit{{1, 0, 40, "! cd sub\nmake login"}, {2, 0, 40, "! cd sub\nmake login"}, {3, 0, 40, "! cd sub\nmake login"}, {4, 0, 40, "! cd sub\nmake login"}, {5, 5, 21, "! gh auth status"}}
+	if !slices.Equal(hits, want) {
+		t.Errorf("hits %+v, want %+v\n%s", hits, want, ansi.Strip(strings.Join(lines, "\n")))
+	}
+	if !strings.HasPrefix(lines[2], styleBang.Render("│ ")) || !strings.HasPrefix(lines[6], styleRule.Render("│ ")) {
+		t.Errorf("bars %q %q", lines[2], lines[6])
+	}
+	if !strings.Contains(lines[5], styleBang.Render(" gh")) || !strings.Contains(lines[5], styleCode.Render("!=")) {
+		t.Errorf("inline %q", lines[5])
+	}
+	if got := ansi.Strip(lines[5])[5:21]; got != "! gh auth status" {
+		t.Errorf("the inline command's cells hold %q", got)
+	}
+	// What the chat cannot show is not in the command: escape sequences, controls; a tab is.
+	if _, hits := drawMarkdownBangs("```\n! printf '\x1b[31m%s\t\x07' red\n```", 40); len(hits) != 1 || hits[0].text != "! printf '%s\t' red" {
+		t.Errorf("controls: %+v", hits)
+	}
+
+	// Wrapped, an inline command is found on each of its rows, the text whole on each; a word
+	// longer than a row too, cut.
+	cmd := "! gh auth login --hostname example.com --scopes repo,read:org,workflow,admin:public_key"
+	lines, hits = drawMarkdownBangs("Run `"+cmd+"` once.", 24)
+	if len(hits) < 3 {
+		t.Fatalf("hits %+v in\n%s", hits, ansi.Strip(strings.Join(lines, "\n")))
+	}
+	var drawn strings.Builder
+	for i, h := range hits {
+		if h.y != i || h.text != cmd {
+			t.Errorf("hit %d %+v", i, h)
+		}
+		drawn.WriteString(ansi.Strip(lines[h.y])[h.x0:h.x1])
+	}
+	if strings.ReplaceAll(drawn.String(), " ", "") != strings.ReplaceAll(cmd, " ", "") {
+		t.Errorf("the hits cover %q", drawn.String())
+	}
+}
+
+// Only where a click puts the command in the prompt, a reply's rows, is a "! command" pink; in a
+// popup, in what a command prints and in a table's cells it is code as any.
+func TestChatMarkdownBangsPinkWhereClicked(t *testing.T) {
+	pink := strings.Split(styleBang.Render("x"), "x")[0]
+	if pink == "" {
+		t.Fatal("no colour to tell")
+	}
+	src := "Run `! ls` or\n```\n! ls\n```\n\n| a | b |\n|---|---|\n| `! ls` | x |"
+	plain := map[string]string{
+		"drawMarkdown": strings.Join(drawMarkdown(src, 40), "\n"),
+		"command":      strings.Join(drawCommand(src, 40), "\n"),
+		"answer":       renderPopup(&BtwPopup{Question: "q", Answer: src}, 60, 20),
+		"plan":         renderPopup(&PermissionPopup{Tool: "ExitPlanMode", Detail: src}, 60, 20),
+	}
+	for name, got := range plain {
+		if strings.Contains(got, pink) || !strings.Contains(got, styleCode.Render(" ls")) || !strings.Contains(got, styleCode.Render("! ls")) {
+			t.Errorf("%s: pink where no click goes, or no code:\n%q", name, got)
+		}
+	}
+	lines, hits := drawMarkdownBangs(src, 40)
+	if len(hits) != 2 || !strings.Contains(lines[0], styleBang.Render("!")) || !strings.HasPrefix(lines[1], styleBang.Render("│ ")) {
+		t.Errorf("a reply: hits %+v\n%q", hits, lines)
+	}
+	table := strings.Join(lines[len(lines)-3:], "\n")
+	if strings.Contains(table, pink) || !strings.Contains(table, styleCode.Render("! ls")) {
+		t.Errorf("the table of a reply:\n%q", table)
+	}
+	if got := strings.Join(drawEntry(ChatEntry{Kind: AssistantEntry, Text: "Run `! ls`"}, 40), "\n"); !strings.Contains(got, pink) {
+		t.Errorf("a reply's inline command is not pink: %q", got)
+	}
+}
+
+// What a click puts in the prompt has no format characters (bidirectional controls, zero-width
+// marks), which reorder or hide what the user is about to run.
+func TestChatMarkdownBangsNoFormat(t *testing.T) {
+	_, hits := drawMarkdownBangs("```\n! echo \u202ehi\u202c \u2066x\u2069\u200b\n```\nor `! ls \u202e-la\u200b`", 40)
+	if len(hits) != 2 || hits[0].text != "! echo hi x" || hits[1].text != "! ls -la" {
+		t.Errorf("hits %+v", hits)
+	}
+}
+
+// A click on a reply's line finds its "! command" past the "› ", a long line cut short its whole
+// text; a Bash call's line or a prompt has none.
+func TestChatBangAt(t *testing.T) {
+	cmd := "! go test ./... -run TestChatBangAt -count 1 -v"
+	reply := ChatEntry{Kind: AssistantEntry, Text: "Run:\n\n```\n" + cmd + "\n```"} // the blank line is not drawn
+	if got := drawBangAt(reply, 30, 1, 10); got != cmd {
+		t.Errorf("the block's row gives %q", got)
+	}
+	if got := drawBangAt(reply, 30, 0, 3); got != "" {
+		t.Errorf("the line above gives %q", got)
+	}
+	if got := drawBangAt(reply, 30, 1, 1); got != "" {
+		t.Errorf("the gutter gives %q", got)
+	}
+	for _, e := range []ChatEntry{{Kind: UserEntry, Text: reply.Text}, {Kind: AssistantEntry, Text: "`! ls`", Bash: true}} {
+		if got := drawBangAt(e, 30, 1, 10) + drawBangAt(e, 30, 0, 3); got != "" {
+			t.Errorf("%+v gives %q", e, got)
+		}
+	}
+}
+
 func TestChatInput(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -588,5 +692,130 @@ func TestDrawMarkdownCodeWraps(t *testing.T) {
 	}
 	if lines := drawMarkdown("```\nab cd\n```", 4); len(lines) != 2 {
 		t.Errorf("w 4: %q", lines)
+	}
+}
+
+// chatCodeText is the text of the rows of block b among lines as drawn: past the bar, the blanks at
+// a row's end trimmed.
+func chatCodeText(lines []string, b drawCodeBlock) string {
+	var rows []string
+	for _, l := range lines[b.from:b.to] {
+		part, ok := strings.CutPrefix(ansi.Strip(l), "│ ")
+		if !ok {
+			return "no bar on " + l
+		}
+		rows = append(rows, strings.TrimRight(part, " "))
+	}
+	return strings.Join(rows, "\n")
+}
+
+// A block of code is found where it is drawn, a row of its bar each, with what it holds as
+// written. A reply drops its blank lines, not a block's: it keeps the block on its rows.
+func TestChatMarkdownCode(t *testing.T) {
+	draft := "Коллеги, привет!  Черновик   длинный, перенос   по словам и   без потерь"
+	block := draft + "\n        indented words that wrap here too\n\nshort"
+	src := "Send this:\n\n```text\n\n" + block + "\n\n```\nthen `x` and\n```\nmake login\n```"
+	for _, w := range []int{24, 3, 80} {
+		lines, code := drawMarkdownCode(src, w)
+		if len(code) != 2 {
+			t.Fatalf("w %d: blocks %+v", w, code)
+		}
+		if b := code[0]; b.text != block || b.to <= b.from {
+			t.Errorf("w %d: %q from %d to %d\n%s", w, b.text, b.from, b.to, ansi.Strip(strings.Join(lines, "\n")))
+		}
+		if b := code[1]; b.text != "make login" || w > 3 && !strings.Contains(ansi.Strip(lines[b.from]), "make") {
+			t.Errorf("w %d: the second block %+v", w, b)
+		}
+		if w == 24 && code[0].to-code[0].from < 6 {
+			t.Errorf("nothing wrapped: %+v", code[0])
+		}
+
+		dense, code := drawReplyCode(src, w)
+		b := code[0]
+		if b.text != block || b.to-b.from != code[0].to-code[0].from {
+			t.Errorf("w %d: a reply's block from %d to %d", w, b.from, b.to)
+		}
+		if w == 80 && chatCodeText(dense, b) != "\n"+draft+"\n        indented words that wrap here too\n\nshort\n" { // the blank lines in it are rows of its bar
+			t.Errorf("w %d: a reply's block from %d to %d is drawn as %q", w, b.from, b.to, chatCodeText(dense, b))
+		}
+		if b.from == 0 || strings.Contains(ansi.Strip(dense[b.from-1]), "│") || b.to < len(dense) && strings.HasPrefix(ansi.Strip(dense[b.to]), "│") {
+			t.Errorf("w %d: the block is not on rows %d to %d", w, b.from, b.to)
+		}
+	}
+	if _, code := drawEntryBlocks(ChatEntry{Kind: AssistantEntry, Text: src, Bash: true}, 40); code != nil {
+		t.Errorf("a Bash line has blocks: %+v", code)
+	}
+	if _, code := drawEntryBlocks(ChatEntry{Kind: UserEntry, Text: src}, 40); code != nil {
+		t.Errorf("a prompt has blocks: %+v", code)
+	}
+}
+
+// What a block of code holds is its lines as written, indent kept, the blank ones around them
+// trimmed; escape sequences, controls and the characters that reorder what is written go, a tab
+// stays.
+func TestChatFenceText(t *testing.T) {
+	got := drawFenceText([]string{"", "  ", "  x\r", "\x1b[31my\x1b[0m\u202e\t\u200bz", "", "w", " ", ""}, 0)
+	if want := "  x\ny\tz\n\nw"; got != want {
+		t.Errorf("%q, want %q", got, want)
+	}
+	if got := drawFenceText([]string{"", " "}, 0); got != "" {
+		t.Errorf("blank: %q", got)
+	}
+}
+
+// A fence indented, as one in a list item is, takes that much of each line away, as CommonMark
+// has it: no more than the line has, and only blanks; what is indented past it stays.
+func TestChatFenceIndent(t *testing.T) {
+	src := "1. Run:\n   ```yaml\n   a: 1\n     b: 2\n  c: 3\n\n\td: 4\n x\n   ```\n2. Then:\n```\n  keep\n```"
+	_, code := drawMarkdownCode(src, 60)
+	if len(code) != 2 {
+		t.Fatalf("blocks %+v", code)
+	}
+	if want := "a: 1\n  b: 2\nc: 3\n\n\td: 4\nx"; code[0].text != want {
+		t.Errorf("in the item: %q, want %q", code[0].text, want)
+	}
+	if code[1].text != "  keep" {
+		t.Errorf("not indented: %q", code[1].text)
+	}
+	if _, code := drawMarkdownCode("1. Run:\n   ```yaml\n   a: 1\n   b: 2", 60); len(code) != 1 || code[0].text != "a: 1\nb: 2" { // still streaming
+		t.Errorf("streaming: %+v", code)
+	}
+}
+
+// The characters that reorder or hide what is written go from a copy; the others of the format
+// class stay: the joiner of an emoji, a non-joiner, a soft hyphen.
+func TestChatNoFormat(t *testing.T) {
+	family := "\U0001F468\u200d\U0001F469\u200d\U0001F467"
+	keep := family + " \u0645\u200c\u0646 co\u00adop"
+	if got := drawFenceText([]string{keep}, 0); got != keep {
+		t.Errorf("%q, want %q", got, keep)
+	}
+	for _, r := range []rune{'\u200b', '\u200e', '\u200f', '\u061c', '\u202a', '\u202e', '\u2066', '\u2069'} {
+		if got := drawFenceText([]string{"a" + string(r) + "b"}, 0); got != "ab" {
+			t.Errorf("U+%04X stays: %q", r, got)
+		}
+	}
+	for _, r := range []rune{'\u2029', '\u2065', '\u202f', '\u200a'} { // next to the ranges, not in them
+		if got := drawFenceText([]string{"a" + string(r) + "b"}, 0); got != "a"+string(r)+"b" {
+			t.Errorf("U+%04X goes: %q", r, got)
+		}
+	}
+}
+
+// A row of the chat says which line of its entry it draws, a blank one that it draws none.
+func TestDrawChatLinesOwners(t *testing.T) {
+	entries := []ChatEntry{
+		{Kind: UserEntry, Text: "one"},
+		{Kind: AssistantEntry, Text: "a\nb\nc"},
+		{Kind: UserEntry, Text: "two"},
+	}
+	_, _, owners := drawChatLines(new(chatCache), entries, 40, 0)
+	want := []chatRow{{0, 0}, {1, 0}, {1, 1}, {1, 2}, {-1, 0}, {2, 0}}
+	if !slices.Equal(owners, want) {
+		t.Errorf("owners %v, want %v", owners, want)
+	}
+	_, _, shown := renderChat(new(chatCache), entries, 40, 2, 2) // from the reply's second line, not its first
+	if want := []chatRow{{1, 1}, {1, 2}}; !slices.Equal(shown, want) {
+		t.Errorf("shown %v, want %v", shown, want)
 	}
 }

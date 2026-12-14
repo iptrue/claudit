@@ -107,13 +107,16 @@ var drawHelpRows = [][2]string{
 	{"ctrl+v", "paste the picture on the clipboard; drop picture files to attach them"},
 	{"↑ ↓", "previous prompts; queued prompts first, edited in their place"},
 	{"!", "a shell command, run in the project; claude gets it and its output and goes on"},
+	{"click a !", "a ! command in claude's reply goes into an empty prompt, to edit or send; a prompt with text keeps it"},
 	{"/", "slash commands: ↑/↓ pick, tab complete, enter run; a typo is held back, enter again sends it"},
 	{"/rename", "name the conversation: the window's title and /resume show the name"},
 	{"esc", "show every agent again, else stop a ! command, else interrupt claude, else clear the prompt, else quit (twice; confirms unfinished tasks)"},
 	{"shift+tab", "permission mode: manual → accept edits → plan → auto; over a request, also answers what the new mode allows"},
 	{"pgup pgdn", "scroll the conversation (or the wheel)"},
-	{"drag", "select text in the conversation or a pane; letting go copies it"},
+	{"drag", "select text in the conversation or a pane; letting go copies it; held past the conversation's top or bottom, it scrolls"},
 	{"click", "what a Bash call does, in the conversation: where it ran, in the terminal"},
+	{"click", "a sent [Pasted text]: show the text in its place; click its first row to fold it"},
+	{"click code", "a block of code in claude's reply is copied as written"},
 	{"", "Questions and permissions"},
 	{"y  n", "allow, deny (esc denies too); ↑/↓ pgup/pgdn scroll; or click"},
 	{"", "Camera"},
@@ -142,7 +145,7 @@ func renderHelp(maxWidth, maxHeight int) string {
 			continue
 		}
 		key := styleAccent.Render(drawFit(r[0], keyW))
-		lines = append(lines, drawFlow([]drawSpan{{r[1], styleFg}}, inner, "  "+key, strings.Repeat(" ", 2+keyW))...)
+		lines = append(lines, drawFlow([]drawSpan{{text: r[1], st: styleFg}}, inner, "  "+key, strings.Repeat(" ", 2+keyW))...)
 	}
 	lines = append(lines, "", styleDim.Render("esc close"))
 	if len(lines) > maxHeight-2 { // a short screen: no blank lines

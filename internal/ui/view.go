@@ -50,7 +50,7 @@ func (m *Model) View() tea.View {
 	v.ProgramStatus = m.programStatus()
 	v.ProgressBar = terminalProgress(v.ProgramStatus.State)
 	w, h := m.Width, m.Height
-	m.zones, m.sel.text = nil, ""
+	m.zones, m.sel.text, m.chatView = nil, "", chatView{}
 	m.pictures.Frame()
 	if m.tooSmall() {
 		m.onDrag = nil
@@ -137,15 +137,35 @@ func (m *Model) View() tea.View {
 	chat, chatMax, shown := renderChat(&m.chatLines, entries, w, chatH, m.ChatScroll)
 	m.chatMax = chatMax
 	if tw, _ := drawChatWidths(w); chatH > 0 { // the text past the "›", short of the times
-		m.zones = append(m.zones, zone{y: ideH, w: w, h: chatH,
-			click: func(_, y int) tea.Cmd {
-				call := "" // a Bash line's: a click shows where it ran
-				if i := shown[y]; i >= 0 {
-					call = entries[i].Call
+		box := image.Rect(2+chatTextCol, ideH, 2+tw, ideH+chatH)
+		m.chatView = chatView{box: box, entries: entries, tw: tw, cache: &m.chatLines}
+		if m.sel.chat {
+			m.sel.box = box
+		}
+		m.zones = append(m.zones, zone{y: ideH, w: w, h: chatH, chat: true,
+			click: func(x, y int) tea.Cmd {
+				call, bang := "", "" // a Bash call or a suggested command
+				var paste func()
+				var block *chatBlock
+				if r := shown[y]; r.entry >= 0 {
+					e := entries[r.entry]
+					if b, ok := m.chatBlockAt(r); ok {
+						block = &b
+					}
+					call, bang = e.Call, drawBangAt(e, tw, r.line, x-2)
+					if p := m.chatLines.pasteAt(r.entry, r.line, x-2); p != "" { // a pasted text's: a click opens or closes it
+						paste = func() { m.togglePaste(r.entry, e, p) }
+					}
 				}
-				return m.clickChat(call, o, w, ideH)
+				return m.clickChat(call, bang, paste, block, box, o, w, ideH)
 			},
 			text: func(int, int) image.Rectangle { return image.Rect(4, 0, 2+tw, chatH) }})
+		if m.sel.block != "" && m.sel.out(m.Now) >= 1 { // the light is out: nothing to light again
+			m.forgetBlock()
+		}
+		if m.sel.block != "" { // lit where the block is drawn now
+			m.lightBlock(shown, ideH, box)
+		}
 	}
 	if len(tasks) > 0 && len(m.Suggest) == 0 { // a click on the task rows opens or closes the list, as ctrl+t does; the completions cover them
 		m.zones = append(m.zones, m.todoZone(ideH+chatH, w, len(tasks)))
@@ -158,7 +178,10 @@ func (m *Model) View() tea.View {
 		parts = append(parts, chat)
 	}
 	parts = append(parts, tasks...)
-	m.Status.Noted = m.sel.noted(m.Now)
+	m.Status.Noted, m.Status.Note = m.sel.noted(m.Now), ""
+	if b := noteBright(m.noteAt, m.Now); b > 0 && !m.sel.released.After(m.noteAt) { // a copy made since says its own
+		m.Status.Noted, m.Status.Note = b, m.noteText
+	}
 	border := theme.Border
 	if bangInput(m.Input.Text) && !m.PanelFocus {
 		border = theme.Pink // the shell mode, as Claude Code marks it
@@ -193,14 +216,22 @@ func (m *Model) View() tea.View {
 	case !m.PanelFocus: // the keys go to the agents panel: no caret in the prompt
 		v.Cursor = tea.NewCursor(2+cx, ideH+chatH+len(tasks)+1+cy)
 	}
-	selecting := m.sel.drag && m.sel.out(m.Now) < 1 && m.Popup == nil && !m.ShowHelp
+	selecting := m.sel.drag && !m.sel.gone && m.sel.out(m.Now) < 1 && m.Popup == nil && !m.ShowHelp &&
+		!((m.sel.chat || m.sel.block != "") && m.chatView.box.Empty())
 	if len(under) == 1 && over == nil && !selecting {
 		v.SetContent(drawBlock(base, w, h))
 		return v
 	}
 	c := lipgloss.NewCanvas(w, h).Compose(lipgloss.NewCompositor(under...))
 	if selecting {
-		m.sel.text = drawSelection(c, m.sel, m.sel.lit(m.Now), m.sel.out(m.Now))
+		shift := 0 // the chat's rows are lines of the conversation: on screen as it is scrolled
+		if m.sel.chat {
+			shift = m.chatView.box.Min.Y - m.chatTop()
+		}
+		m.sel.text = drawSelection(c, m.sel, m.sel.lit(m.Now), m.sel.out(m.Now), shift)
+		if m.sel.block != "" {
+			m.sel.text = m.sel.block
+		}
 	}
 	if m.Popup != nil || m.ShowHelp {
 		drawDim(c)
@@ -236,20 +267,13 @@ func drawDim(c *lipgloss.Canvas) {
 // drawSelection lights the cells of c that s covers in lit, from where the drag began to where it
 // is in reading order within its box, out of 1 gone out, and returns their text: a line per row,
 // without trailing blanks. A row is lit as far as its text goes: its blanks after it stay dark.
-func drawSelection(c *lipgloss.Canvas, s selection, lit color.Color, out float64) string {
-	from, to := s.from, s.to
-	if to.Y < from.Y || to.Y == from.Y && to.X < from.X {
-		from, to = to, from
-	}
+// Row y of s is row y+shift of c; the rows off its box stay out.
+func drawSelection(c *lipgloss.Canvas, s selection, lit color.Color, out float64, shift int) string {
+	from, to := s.ends()
 	var rows []string
-	for y := from.Y; y <= to.Y; y++ {
-		x0, x1 := s.box.Min.X, s.box.Max.X
-		if y == from.Y {
-			x0 = from.X
-		}
-		if y == to.Y {
-			x1 = to.X + 1
-		}
+	for y := max(from.Y, s.box.Min.Y-shift); y <= min(to.Y, s.box.Max.Y-1-shift); y++ {
+		x0, x1 := s.span(y)
+		y := y + shift
 		end := x0 // past the row's last character
 		for x := x0; x < x1; x++ {
 			if cell := c.CellAt(x, y); cell != nil && strings.TrimSpace(cell.Content) != "" {

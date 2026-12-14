@@ -64,8 +64,11 @@ type Model struct {
 
 	chatMax    int               // largest useful ChatScroll, written by View
 	chatLines  chatCache         // drawn chat entries, kept by View
+	chatView   chatView          // the chat as the last frame drew it, written by View
 	zones      []zone            // what clicks act on, written by View
 	sel        selection         // the text the mouse drags over; View writes what it covers
+	noteText   string            // what the status line's last note said in place of the hints, besides a copy's
+	noteAt     time.Time         // when it was said; zero for none
 	scroll     ideview.Scroll    // how far the wheel scrolled the IDE's panes; View forgets those it no longer draws
 	termCache  ideview.TermCache // wrapped row counts for the visible terminals
 	pictures   *picture.Cache    // picture files the editor shows, and what the terminal has of them
@@ -73,6 +76,7 @@ type Model struct {
 	inspection *inspection       // the IDE the user is reading during the interaction cooldown
 	ideHeight  int               // IDE height in the last frame before the task list took its rows; -1 before the first frame
 	mouseDown  bool              // a held button protects the view until five seconds after release
+	selTick    bool              // a drag held past the chat's edge scrolls it: a frame of it is on the way
 	send       func(protocol.Outbound)
 	queue      []Popup          // requests waiting behind the open popup
 	behind     string           // the state of main while "waiting for you" covers it
@@ -123,10 +127,13 @@ type Model struct {
 	context   protocol.Context    // how full main's context was at its last model call
 	windows   map[string]int      // the context window of each model, from the turns' results
 	pending   []string            // prompts typed while claude works, held until a quiet period or its turn ends
+	queueHeld bool                // a queued flush waits for the mouse button to be released
 	pendingAt time.Time           // when a prompt was last queued or its edit saved
 	queueAt   int                 // index in pending of the prompt taken into the prompt to edit; -1 for none
 
-	attached map[string]attachment // what the placeholders of long pastes and pictures stand for, by placeholder
+	attached   map[string]attachment // what the placeholders of long pastes and pictures stand for, by placeholder
+	pasteSets  map[string]*pasteSet  // the pasted texts of each prompt sent or queued, by its text
+	queuedOpen []string              // by index in pending, the placeholders of that prompt's pasted texts opened in the chat; may be shorter
 
 	bangRun  *bangRun // the ! command running; nil for none
 	bangs    int      // ! commands run, for their ids
@@ -158,6 +165,9 @@ type ChatEntry struct {
 	Bang     string         // a CommandEntry's: the ! command whose output Text is; "" while it runs
 	At       time.Time      // when it was said, shown grey at the right; zero for not known
 	Tokens   protocol.Usage // a prompt's: the tokens its turn took, zero for not known; not drawn while the count is wrong
+	open     string         // a prompt's: the placeholders of its pasted texts a click opened to their text, one after another
+	pastes   *pasteSet      // a prompt's: what its placeholders of pasted texts stand for; nil for none, or not known
+	queue    int            // a queued prompt's: its index in pending
 }
 
 // Status feeds the status line.
@@ -166,7 +176,8 @@ type Status struct {
 	Effort  string  // of the model: "low" … "max"; "" when not known, for a model without efforts, or "auto" until claude tells its level
 	State   string  // "starting", "idle", "thinking", "responding", "running", "waiting for you", "exited"
 	Busy    bool    // the agent is working: show a spinner
-	Noted   float64 // a copy to the clipboard just made: how bright its note is in place of the hints, 1 down to 0
+	Noted   float64 // a copy to the clipboard just made, or another note: how bright it is in place of the hints, 1 down to 0
+	Note    string  // what the note says; "" for the note of a copy
 	Frame   int     // spinner frame
 	Usage   string  // rate-limit use, "5h 9% · 7d 58% · fable 3%", or the cost, "$0.0123", without limits
 	Elapsed string  // how long the current turn has run, e.g. "12s"; "" between turns
@@ -269,6 +280,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.onDrag = nil
+		if m.sel.chat && msg.Width != m.Width && m.sel.released.IsZero() { // its lines wrap anew: what a drag held is gone; a copy is made already
+			m.sel = selection{}
+		}
 		m.Width, m.Height = msg.Width, msg.Height
 		if m.pictures.Kitty() { // a new font size comes with a new size
 			cmd = tea.Raw(picture.AskCell)
@@ -332,8 +346,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.onDrag(msg.X, msg.Y)
 			} else {
 				m.dragTo(msg.X, msg.Y)
+				cmd = m.holdSelScroll()
 			}
 		}
+	case selScrollMsg:
+		cmd = m.selScroll()
 	case tea.MouseReleaseMsg:
 		m.onDrag = nil
 		if m.mouseDown {
@@ -345,12 +362,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.onRelease = nil
 		cmd = m.copySelection()
+		if m.queueHeld {
+			m.release()
+		}
 	case tea.FocusMsg:
 		m.Away = false
 	case tea.BlurMsg:
 		m.onDrag = nil
 		m.Away = true
 		m.mouseDown = false
+		m.onRelease, m.sel = nil, selection{}
+		if m.queueHeld {
+			m.release()
+		}
 	}
 	if !m.Away || m.Status.Busy { // the user saw it, or claude works again
 		m.unseen = ""
@@ -390,7 +414,7 @@ func (m *Model) tickInterval() time.Duration {
 // while claude starts, a copied selection and its note going out.
 func (m *Model) animating() bool {
 	return m.Status.State == "starting" || !m.popupAt.IsZero() && m.Now.Sub(m.popupAt) < drawPopupDrop ||
-		m.sel.noted(m.Now) > 0 // it outlasts the selection's light
+		m.sel.noted(m.Now) > 0 || noteBright(m.noteAt, m.Now) > 0 // it outlasts the selection's light
 }
 
 func (m *Model) nextTick() tea.Cmd {
@@ -500,6 +524,7 @@ func (m *Model) handleEvent(ev protocol.Event) {
 		}
 	case protocol.Reset:
 		m.Chat, m.chatLines, m.ChatScroll, m.btwSaid = nil, chatCache{}, 0, nil
+		m.onRelease, m.sel = nil, selection{}
 		m.context, m.todo = protocol.Context{}, todo{}
 		m.named, m.naming = "", ""
 		m.local("Conversation cleared")
@@ -1050,7 +1075,7 @@ func (m *Model) prompt(text string) tea.Cmd {
 		return nil
 	}
 	if !isCmd {
-		m.Chat = append(m.Chat, ChatEntry{Kind: UserEntry, Text: text, At: m.clock()})
+		m.Chat = append(m.Chat, ChatEntry{Kind: UserEntry, Text: text, At: m.clock(), pastes: m.pastesOf(text)})
 	} else if !m.Status.Replay {
 		m.echoGoal(text)
 	}
@@ -1085,9 +1110,9 @@ func (m *Model) chatEntries() []ChatEntry {
 	}
 	for i, p := range m.pending {
 		if i != m.queueAt { // that one is in the prompt
-			e := ChatEntry{Kind: UserEntry, Text: p, Queued: true}
+			e := ChatEntry{Kind: UserEntry, Text: p, Queued: true, open: m.queuedOpened(i), pastes: m.pastesOf(p), queue: i}
 			if goal := goalCondition(p); goal != "" {
-				e.Kind, e.Text = CommandEntry, "Goal set: "+goal
+				e.Kind, e.Text, e.open, e.pastes = CommandEntry, "Goal set: "+goal, "", nil
 			}
 			entries = append(entries, e)
 		}
@@ -1133,6 +1158,9 @@ func (m *Model) keepQueued() bool {
 	text := tidy(string(m.Input.Text))
 	if text == "" {
 		m.pending = slices.Delete(m.pending, m.queueAt, m.queueAt+1)
+		if m.queueAt < len(m.queuedOpen) {
+			m.queuedOpen = slices.Delete(m.queuedOpen, m.queueAt, m.queueAt+1)
+		}
 	} else {
 		m.pending[m.queueAt] = text
 	}
@@ -1159,6 +1187,11 @@ func (m *Model) release() {
 // since claude reads only a whole message as a command; what follows it waits for the next turn.
 // A prompt being edited holds itself and those after it back, so they go in their order.
 func (m *Model) flush() {
+	if m.mouseDown { // keep the text under a held click or selection stable
+		m.queueHeld = true
+		return
+	}
+	m.queueHeld = false
 	end := len(m.pending)
 	if m.queueAt >= 0 {
 		end = m.queueAt
@@ -1183,15 +1216,17 @@ func (m *Model) flush() {
 	if m.Status.Busy && at > 0 && m.Chat[at-1].Kind == AssistantEntry {
 		at-- // keep the streaming reply last, as local command output does
 	}
-	for _, p := range m.pending[:n] {
+	for i, p := range m.pending[:n] {
 		if !isCmd { // a command goes alone and stays out of the chat
-			m.Chat = slices.Insert(m.Chat, at, ChatEntry{Kind: UserEntry, Text: p, At: m.clock()})
+			m.chatInserted(at)
+			m.Chat = slices.Insert(m.Chat, at, ChatEntry{Kind: UserEntry, Text: p, At: m.clock(), open: m.queuedOpened(i), pastes: m.pastesOf(p)})
 			at++
 		} else {
 			m.echoGoal(p)
 		}
 	}
 	m.pending = m.pending[n:]
+	m.queuedOpen = m.queuedOpen[min(n, len(m.queuedOpen)):]
 	if m.queueAt >= 0 {
 		m.queueAt -= n
 	}
