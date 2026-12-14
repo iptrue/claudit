@@ -309,7 +309,10 @@ func TestChatPathOutside(t *testing.T) {
 		filepath.ToSlash(filepath.Join(filepath.Dir(root), "sib", "x.md")), filepath.ToSlash(root), root + "/",
 		"//h/s/x", `\\h\s\x`, "/??/UNC/h/s/x", `\\??\UNC\h\s\x`, "C:foo/x", "dir/evil.exe::$DATA", "logs/a:b.txt"}
 	if runtime.GOOS == "windows" { // the names it keeps for devices, which a look would open
-		words = append(words, "src/COM1", "docs/CON", "x/NUL.txt", "NUL", "src/NUL")
+		words = append(words, "src/COM1", "docs/CON", "x/CONIN$", "NUL", "src/NUL")
+		if !filepath.IsLocal("NUL.txt") { // with an extension too, before Windows 11; a file's name since
+			words = append(words, "x/NUL.txt")
+		}
 	}
 	for _, w := range words {
 		if to, ok := p.resolve(w, root); ok {
@@ -402,7 +405,7 @@ func TestChatPathLinkDots(t *testing.T) {
 		"a/inner":  "../real/deep",
 		"a/l.md":   "inner/../x.md",
 		"a/up.md":  "inner/../../../sib/secret.md",
-		"a/abs.md": root + "/a/../real/x.md", // a ".." in an absolute target: not followed
+		"a/abs.md": root + "/a/../real/x.md", // a ".." in an absolute target: not followed where the link keeps it
 		"a/in.md":  filepath.Join(root, "real", "x.md"),
 	}
 	for name, to := range links {
@@ -418,6 +421,9 @@ func TestChatPathLinkDots(t *testing.T) {
 		got[l.to.shown] = filepath.ToSlash(rel)
 	}
 	want := map[string]string{"a/l.md": "real/x.md", "a/in.md": "real/x.md", "a/inner/d.md": "real/deep/d.md"}
+	if runtime.GOOS == "windows" { // the link keeps its absolute target cleaned, with no ".." to climb past a link
+		want["a/abs.md"] = "real/x.md"
+	}
 	if !maps.Equal(got, want) {
 		t.Errorf("links lead to %v, want %v", got, want)
 	}

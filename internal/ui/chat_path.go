@@ -339,7 +339,8 @@ var pathLineRe = regexp.MustCompile(`^(.+?)((?::\d+){1,2})$`)
 // over the network, handing it the user's credentials. Nor does a URL, a word of slashes and dots
 // alone ("/", "./"), a word without a "/", another user's home ("~root/x"), the project itself,
 // a ":" past the drive, a stream of a file on Windows, a name Windows keeps for a device
-// ("src/COM1", "x/NUL.txt"), or a name the explorer hides (".git/config", "node_modules/x").
+// ("src/COM1", "x/NUL", "x/NUL.txt" before Windows 11), or a name the explorer hides
+// (".git/config", "node_modules/x").
 func (p *pathCheck) resolve(word, root string) (pathTarget, bool) {
 	t := pathTarget{shown: word}
 	name := word
@@ -433,7 +434,7 @@ func pathReal(root, path string) (real string, ok bool) {
 			switch {
 			case filepath.IsAbs(to):
 				// By its names from root; a ".." in it could climb past a link of its own, which
-				// a clean of the name does not see.
+				// a clean of the name does not see. Windows keeps such a target cleaned.
 				r, in := pathUnder(root, filepath.Clean(to))
 				if !in || slices.Contains(strings.Split(filepath.ToSlash(to), "/"), "..") {
 					return "", false
